@@ -13,8 +13,9 @@ A native macOS cinema video player built with **Swift 6 strict concurrency**, **
   - Indexes titles/folders, thumbnails, deduplicated scene keyframes, native 16-frame spatio-temporal video clips, and spoken subtitle quotes into a 1024-d Accelerate AMX vector store.
   - Search by natural language, drag-and-drop image, `⌘⇧V` clipboard image, "Find Similar Scene", or semantic search inside the live playback queue — clicking a match jumps straight to the timestamp.
   - Persistent search history (text, image thumbnails, and similar-video queries) with one-click clear.
-- **Apple Silicon Speech, Touch ID Vault & Continuity**
-  - On-device `SFSpeechRecognizer` subtitle generation with automatic quote indexing into Clipstral, plus live `AVSpeechSynthesizer` subtitle dubbing with audio ducking.
+- **Gradium Phonon TTS, Apple SpeechAnalyzer, Touch ID Vault & Continuity**
+  - On-device macOS 26/27 **`SpeechAnalyzer` + `SpeechTranscriber`** offline subtitle generation (no 1-minute cap) with automatic spoken-quote indexing into Mistral Clipstral.
+  - **Gradium Phonon 31M TTS** (`gradium-ai/xn-ptts`, Core ML 8 on Apple Neural Engine, <40 ms latency) for Live AI Subtitle Dubbing with automatic audio ducking, isolated in its own dynamic `VidplayerPhonon` framework.
   - Touch ID Vault locking for private folders, perceptual duplicate finder (`>= 96%` cosine similarity), and Bonjour `_vids._tcp` LAN playback handoff.
 
 ## Architecture
@@ -28,7 +29,8 @@ Modular SwiftPM workspace (`Packages/VidplayerKit`, Swift 6.2 / `.swiftLanguageM
 | `VidplayerPlatform` | Minimal isolated AppKit bridge (`NSOpenPanel`/bookmarks, clipboard image, Touch ID, thermal/power monitor, `DirectoryWatcher`) |
 | `VidplayerData` | SwiftData persistence (`@ModelActor`), `PreferencesStore` (tracks, history, collections), `ThumbnailService`, `LanContinuityService` |
 | `VidplayerPlayback` | `AVFoundationBackend`, `LibmpvBackend`, `AdaptivePlaybackController`, `HoverPreviewController`, `FilmstripService`, `ChapterAndExportService` |
-| `VidplayerIntelligence` | `ClipstralEngine` (`CoreAI`), `VectorIndexActor` (Accelerate BLAS), `VisualIndexCoordinator`, `OfflineSpeechService` |
+| `VidplayerPhonon` | Dynamic local framework isolating Gradium `PhononTTS` Core ML 8 + ANE runtime |
+| `VidplayerIntelligence` | `ClipstralEngine` (`CoreAI`), `VectorIndexActor` (Accelerate BLAS), `VisualIndexCoordinator`, `OfflineSpeechService` (`SpeechAnalyzer` + Gradium Phonon) |
 | `VidplayerFeatures` | SwiftUI `@Observable` view models and views (Library, Cinema Player, Queue, Sources/Vault, Clipstral AI Hub) |
 | `VidplayerApp` | `@main` macOS `App`, menu bar `Commands`, and Finder "Open With" handling |
 
