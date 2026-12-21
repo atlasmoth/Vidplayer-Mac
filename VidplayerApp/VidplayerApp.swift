@@ -53,6 +53,11 @@ struct VidplayerApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
+                Button("Open Network Stream / Server…") {
+                    container.showingNetworkSheet = true
+                }
+                .keyboardShortcut("u", modifiers: [.command])
+
                 Button("Search by Image…") {
                     if container.isPlayerPresented { container.closePlayer() }
                     container.libraryVM.pickAndSearchByImage()
@@ -106,7 +111,7 @@ struct VidplayerApp: App {
                         container.playerVM.togglePlayPause()
                     }
                 }
-                .keyboardShortcut(" ", modifiers: [])
+                .keyboardShortcut(.return, modifiers: [.command])
                 .disabled(!container.isPlayerPresented)
 
                 Button("Rewind 5 Seconds") {
@@ -123,10 +128,22 @@ struct VidplayerApp: App {
 
                 Divider()
 
-                Button("Float on Top (Mini-Player)") {
-                    container.playerVM.toggleAlwaysOnTop()
+                Button("Picture in Picture / Float on Top") {
+                    container.playerVM.toggleNativePiP()
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!container.isPlayerPresented)
+
+                Button("Media Info HUD") {
+                    container.playerVM.toggleMediaInfoHUD()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(!container.isPlayerPresented)
+
+                Button("Subtitle CueJump Sidebar") {
+                    container.playerVM.toggleTranscriptSidebar()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .option])
                 .disabled(!container.isPlayerPresented)
 
                 Button("Toggle Native Fullscreen") {
@@ -149,8 +166,46 @@ struct VidplayerApp: App {
             }
         }
 
+        WindowGroup("Vidplayer Window", id: "standalone-player", for: String.self) { $urlString in
+            if let urlString {
+                StandalonePlayerWindowView(urlString: urlString)
+            }
+        }
+        .defaultSize(width: 860, height: 520)
+
         Settings {
             VidplayerSettingsView(container: container)
+        }
+
+        MenuBarExtra("Vidplayer", systemImage: container.playbackController.isPlaying ? "play.circle.fill" : "play.circle") {
+            if let video = container.playerVM.currentVideo {
+                Text(video.title)
+                    .font(.headline)
+                Divider()
+                Button(container.playbackController.isPlaying ? "Pause" : "Play") {
+                    container.playerVM.togglePlayPause()
+                }
+                Button("Rewind 5s") { container.playerVM.seekBackward() }
+                Button("Forward 5s") { container.playerVM.seekForward() }
+                Button("Next Video") { container.playerVM.playNext() }
+                Button("Previous Video") { container.playerVM.playPrevious() }
+                Divider()
+            } else {
+                Text("Vidplayer — Idle")
+                Divider()
+            }
+            Button("Show Vidplayer") {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+            }
+            Button("Open Network Stream…") {
+                NSApp.activate(ignoringOtherApps: true)
+                container.showingNetworkSheet = true
+            }
+            Divider()
+            Button("Quit Vidplayer") {
+                NSApp.terminate(nil)
+            }
         }
     }
 }
