@@ -31,24 +31,33 @@ public actor VectorIndexActor {
     private var records: [VectorRecord] = []
     private var matrix: [Float] = []
 
-    public init(appSupportSubfolder: String = "Vidplayer") {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = base
-            .appendingPathComponent(appSupportSubfolder, isDirectory: true)
-            .appendingPathComponent("clipstral_index", isDirectory: true)
+    public init(appSupportSubfolder: String = "Vidplayer", directory: URL? = nil) {
+        let dir: URL
+        if let directory {
+            dir = directory
+        } else {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            dir = base
+                .appendingPathComponent(appSupportSubfolder, isDirectory: true)
+                .appendingPathComponent("clipstral_index", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.metaURL = dir.appendingPathComponent("records.json")
         self.matrixURL = dir.appendingPathComponent("vectors.f32")
 
         if let metaData = try? Data(contentsOf: metaURL),
            let decoded = try? JSONDecoder().decode([VectorRecord].self, from: metaData),
+           decoded.enumerated().allSatisfy({ $0.element.offset == $0.offset }),
            let vecData = try? Data(contentsOf: matrixURL),
            vecData.count == decoded.count * Self.dimension * MemoryLayout<Float>.size
         {
-            self.records = decoded
-            self.matrix = vecData.withUnsafeBytes { raw in
+            let loadedFloats = vecData.withUnsafeBytes { raw in
                 Array(raw.bindMemory(to: Float.self))
+            }
+            if !loadedFloats.contains(where: { !$0.isFinite }) {
+                self.records = decoded
+                self.matrix = loadedFloats
             }
         }
     }
@@ -73,7 +82,7 @@ public actor VectorIndexActor {
         entries: [(timestampMs: Int64, kind: VectorKind, vector: [Float])],
         preserveSpokenQuotes: Bool = true
     ) {
-        let validEntries = entries.filter { $0.vector.count == Self.dimension }
+        let validEntries = entries.filter { Self.isValidVector($0.vector) }
         guard !validEntries.isEmpty else { return }
 
         var keptRecords: [VectorRecord] = []
@@ -125,7 +134,7 @@ public actor VectorIndexActor {
         sourceId: String,
         entries: [(timestampMs: Int64, vector: [Float])]
     ) {
-        let valid = entries.filter { $0.vector.count == Self.dimension }
+        let valid = entries.filter { Self.isValidVector($0.vector) }
         guard !valid.isEmpty else { return }
 
         var keptRecords: [VectorRecord] = []
@@ -210,7 +219,7 @@ public actor VectorIndexActor {
         minScore: Float = 0.22,
         limit: Int = 60
     ) -> [VisualSearchHit] {
-        guard !records.isEmpty, queryVector.count == Self.dimension else { return [] }
+        guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
         let normalizedQuery = Self.l2Normalize(queryVector)
         let rowCount = records.count
         var scores = [Float](repeating: 0, count: rowCount)
@@ -240,7 +249,7 @@ public actor VectorIndexActor {
         var bestByVideo: [String: VisualSearchHit] = [:]
         for i in 0 ..< rowCount {
             let score = scores[i]
-            if score < minScore { continue }
+            if !score.isFinite || score < minScore { continue }
             let rec = records[i]
             if rec.videoId == excludeVideoId { continue }
             if lockedSourceIds.contains(rec.sourceId) { continue }
@@ -273,7 +282,7 @@ public actor VectorIndexActor {
         minScore: Float = 0.20,
         limit: Int = 20
     ) -> [VisualSearchHit] {
-        guard !records.isEmpty, queryVector.count == Self.dimension else { return [] }
+        guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
         let normalizedQuery = Self.l2Normalize(queryVector)
         let matchingRecords = records.filter {
             $0.videoId == videoId && ($0.kind == .deepSceneFrame || $0.kind == .spokenQuote) && $0.timestampMs >= 0
@@ -289,7 +298,7 @@ public actor VectorIndexActor {
                     vDSP_dotpr(matPtr.baseAddress! + start, 1, qPtr.baseAddress!, 1, &dot, vDSP_Length(Self.dimension))
                 }
             }
-            if dot >= minScore {
+            if dot.isFinite && dot >= minScore {
                 hits.append(
                     VisualSearchHit(
                         videoId: rec.videoId,
@@ -389,6 +398,16 @@ public actor VectorIndexActor {
             guard ids.count >= 2 else { return nil }
             return (ids, maxSimForRoot[root] ?? minSimilarity)
         }.sorted { $0.similarity > $1.similarity }
+    }
+
+    public static func isValidVector(_ v: [Float]) -> Bool {
+        guard v.count == Self.dimension else { return false }
+        var sumSq: Float = 0
+        for x in v {
+            if !x.isFinite { return false }
+            sumSq += x * x
+        }
+        return sumSq.isFinite && sumSq > 1e-12
     }
 
     public static func cosine(_ a: [Float], _ b: [Float]) -> Float {
