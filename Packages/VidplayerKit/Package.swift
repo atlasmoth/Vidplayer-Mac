@@ -35,6 +35,7 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("IOKit"),
             ]
@@ -97,6 +98,16 @@ let package = Package(
                 "VidplayerModels",
                 "VidplayerDesignSystem",
                 "VidplayerPlatform",
+                "VidplayerData",
+                "VidplayerPlayback",
+                "VidplayerIntelligence",
+            ],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "VidplayerKitTests",
+            dependencies: [
+                "VidplayerModels",
                 "VidplayerData",
                 "VidplayerPlayback",
                 "VidplayerIntelligence",

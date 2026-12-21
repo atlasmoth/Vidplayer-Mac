@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import Foundation
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -85,6 +86,22 @@ public enum FolderPickerBridge {
         panel.title = "Export Video Clip"
         panel.nameFieldStringValue = suggestedName
         panel.allowedContentTypes = [.mpeg4Movie]
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    public static func pickShaderURL() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Load Custom GLSL Video Shader"
+        panel.prompt = "Load Shader"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "glsl") ?? .plainText,
+            UTType(filenameExtension: "hook") ?? .plainText,
+            .plainText,
+        ]
         guard panel.runModal() == .OK else { return nil }
         return panel.url
     }
@@ -273,5 +290,147 @@ public final class WindowBridge {
 
     private var activeWindow: NSWindow? {
         NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible })
+    }
+}
+
+public enum FileTrashBridge {
+    @discardableResult
+    public static func moveToTrash(url: URL) -> Bool {
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+public enum SiblingQueueResolver {
+    public static func siblingVideos(around fileURL: URL) -> [VideoItem] {
+        let dir = fileURL.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return entries
+            .filter { VideoItem.supportedVideoExtensions.contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            .map { url in
+                let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
+                return VideoItem(
+                    id: "external_\(url.standardizedFileURL.path.hashValue)",
+                    sourceId: "external",
+                    fileName: url.lastPathComponent,
+                    title: VideoFormatting.title(from: url.lastPathComponent),
+                    urlString: url.absoluteString,
+                    sizeBytes: Int64(vals?.fileSize ?? 0),
+                    createdAt: vals?.creationDate ?? .now,
+                    modifiedAt: vals?.contentModificationDate ?? .now,
+                    fileExtension: url.pathExtension.lowercased(),
+                    relativePath: url.lastPathComponent
+                )
+            }
+    }
+}
+
+public enum AudioDeviceBridge {
+    public static func outputDevices() -> [AudioOutputDevice] {
+        var defaultID = AudioDeviceID(0)
+        var defaultSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var defaultAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddr,
+            0,
+            nil,
+            &defaultSize,
+            &defaultID
+        )
+
+        var propSize: UInt32 = 0
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &propSize) == noErr,
+              propSize > 0
+        else { return [] }
+
+        let count = Int(propSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &propSize, &deviceIDs) == noErr else {
+            return []
+        }
+
+        var results: [AudioOutputDevice] = []
+        for id in deviceIDs {
+            var streamSize: UInt32 = 0
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let status = AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize)
+            guard status == noErr, streamSize > 0 else { continue }
+
+            let name = copyStringProperty(deviceID: id, selector: kAudioObjectPropertyName) ?? "Audio Output"
+            let uid = copyStringProperty(deviceID: id, selector: kAudioDevicePropertyDeviceUID) ?? "\(id)"
+            results.append(AudioOutputDevice(deviceID: id, uid: uid, name: name, isDefault: id == defaultID))
+        }
+        return results
+    }
+
+    private static func copyStringProperty(deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &value) == noErr,
+              let str = value?.takeRetainedValue()
+        else { return nil }
+        return str as String
+    }
+}
+
+@MainActor
+public final class PlayerScrollMonitor {
+    private var monitor: Any?
+
+    public init() {}
+
+    public func start(
+        onHorizontalDelta: @escaping @MainActor (CGFloat) -> Void,
+        onVerticalDelta: @escaping @MainActor (CGFloat) -> Void
+    ) {
+        stop()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            // Only intercept trackpad/mouse wheel when not scrolling inside a sidebar/popover scroll view
+            if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) && abs(event.scrollingDeltaX) > 1.5 {
+                let dx = event.scrollingDeltaX
+                Task { @MainActor in onHorizontalDelta(dx) }
+            } else if abs(event.scrollingDeltaY) > 1.5 && event.modifierFlags.contains(.option) {
+                let dy = event.scrollingDeltaY
+                Task { @MainActor in onVerticalDelta(dy) }
+            }
+            return event
+        }
+    }
+
+    public func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
     }
 }
