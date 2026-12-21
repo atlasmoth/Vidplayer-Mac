@@ -1,0 +1,215 @@
+import AppKit
+import Foundation
+import IOKit.ps
+import IOKit.pwr_mgt
+import LocalAuthentication
+import UniformTypeIdentifiers
+import VidplayerModels
+
+@MainActor
+public enum FolderPickerBridge {
+    public struct PickedFolder: Sendable {
+        public let url: URL
+        public let bookmarkData: Data?
+        public let sourceType: MediaSourceType
+    }
+
+    public static func pickFolder() -> PickedFolder? {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Video Folder or Drive"
+        panel.message = "Pick any local folder, Downloads, Movies, external USB/SD drive, or mounted SMB/NAS share."
+        panel.prompt = "Add Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+
+        let bookmark = try? url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        let values = try? url.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsLocalKey])
+        let sourceType: MediaSourceType = if values?.volumeIsLocal == false {
+            .smbMount
+        } else if values?.volumeIsRemovable == true || url.path.hasPrefix("/Volumes/") {
+            .externalVolume
+        } else {
+            .localFolder
+        }
+        return PickedFolder(url: url, bookmarkData: bookmark, sourceType: sourceType)
+    }
+
+    public static func pickImageURL() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Search Videos by Photo"
+        panel.prompt = "Search"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image, .png, .jpeg, .heic, .webP]
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    public static func pickSubtitleURL() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Load External Subtitle"
+        panel.prompt = "Load"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "srt") ?? .plainText,
+            UTType(filenameExtension: "vtt") ?? .plainText,
+            UTType(filenameExtension: "ass") ?? .plainText,
+            UTType(filenameExtension: "ssa") ?? .plainText,
+            .plainText,
+        ]
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    public static func pickVideoExportDestination(suggestedName: String) -> URL? {
+        let panel = NSSavePanel()
+        panel.title = "Export Video Clip"
+        panel.nameFieldStringValue = suggestedName
+        panel.allowedContentTypes = [.mpeg4Movie]
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    public static func resolveBookmark(_ bookmarkData: Data) -> URL? {
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: bookmarkData,
+            options: [.withSecurityScope],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return nil
+        }
+        _ = url.startAccessingSecurityScopedResource()
+        return url
+    }
+}
+
+@MainActor
+public enum ClipboardImageBridge {
+    public static func readClipboardImage() -> CGImage? {
+        let pb = NSPasteboard.general
+        if let image = NSImage(pasteboard: pb) {
+            var rect = CGRect(origin: .zero, size: image.size)
+            if let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                return cg
+            }
+        }
+        if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL],
+           let first = urls.first,
+           let img = NSImage(contentsOf: first)
+        {
+            var rect = CGRect(origin: .zero, size: img.size)
+            return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+        return nil
+    }
+}
+
+public enum TouchIDVault {
+    public static func authenticate(reason: String) async -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+}
+
+public enum PowerThermalMonitor {
+    public static var thermalState: ProcessInfo.ThermalState {
+        ProcessInfo.processInfo.thermalState
+    }
+
+    public static var isSevereThermal: Bool {
+        let state = ProcessInfo.processInfo.thermalState
+        return state == .serious || state == .critical
+    }
+
+    public static var isModerateThermal: Bool {
+        ProcessInfo.processInfo.thermalState == .fair
+    }
+
+    public static var isPluggedIn: Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(snapshot)?.takeRetainedValue() as String?
+        else {
+            return true
+        }
+        return type == kIOPSACPowerValue
+    }
+}
+
+@MainActor
+public final class DisplaySleepAssertion {
+    private var assertionID: IOPMAssertionID = 0
+    private var isActive = false
+
+    public init() {}
+
+    public func setPreventSleep(_ prevent: Bool, reason: String = "Vidplayer video playback") {
+        if prevent && !isActive {
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason as CFString,
+                &assertionID
+            )
+            isActive = (result == kIOReturnSuccess)
+        } else if !prevent && isActive {
+            IOPMAssertionRelease(assertionID)
+            assertionID = 0
+            isActive = false
+        }
+    }
+}
+
+public final class DirectoryWatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "ebuka.vidplayer.dirwatcher", qos: .utility)
+    private var sources: [DispatchSourceFileSystemObject] = []
+
+    public init() {}
+
+    public func watch(urls: [URL], onChange: @escaping @Sendable () -> Void) {
+        stop()
+        for url in urls {
+            let fd = open(url.path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .extend],
+                queue: queue
+            )
+            source.setEventHandler(handler: onChange)
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            sources.append(source)
+        }
+    }
+
+    public func stop() {
+        for source in sources {
+            source.cancel()
+        }
+        sources.removeAll()
+    }
+
+    deinit {
+        stop()
+    }
+}
