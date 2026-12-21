@@ -392,4 +392,62 @@ struct VidplayerFuzzTests {
         let hitPruned = await reloaded.search(queryVector: basis(28 + 300), activeSourceId: nil, lockedSourceIds: [])
         #expect(!hitPruned.contains(where: { $0.videoId == "v28" }))
     }
+
+    @Test("VectorIndexActor modality separation prevents Clipstral title cosine from hijacking visual timestamps")
+    func clipstralModalitySeparation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vidplayer_modality_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = VectorIndexActor(directory: dir)
+        var query = [Float](repeating: 0, count: VectorIndexActor.dimension)
+        query[0] = 1.0
+
+        func vecWithCosine(_ c: Float) -> [Float] {
+            var v = [Float](repeating: 0, count: VectorIndexActor.dimension)
+            v[0] = c
+            v[1] = sqrt(max(0, 1 - c * c))
+            return v
+        }
+
+        // Video A: real visual scene match at 12s (cos=0.25) AND a mediocre title (cos=0.52)
+        await store.upsert(
+            videoId: "visual_win",
+            sourceId: "s1",
+            passLevel: VectorIndexActor.passDeep,
+            entries: [
+                (-1, .titleMetadata, vecWithCosine(0.52)),
+                (12_000, .deepSceneFrame, vecWithCosine(0.25)),
+            ]
+        )
+
+        // Video B: weak noise title (cos=0.50), zero visual match (cos=0.05) — must NOT show up!
+        await store.upsert(
+            videoId: "title_noise",
+            sourceId: "s1",
+            passLevel: VectorIndexActor.passDeep,
+            entries: [
+                (-1, .titleMetadata, vecWithCosine(0.50)),
+                (3_000, .deepSceneFrame, vecWithCosine(0.05)),
+            ]
+        )
+
+        // Video C: subtle Clipstral scene match at 25s (cos=0.17) — must be returned (not cut off by 0.22!)
+        await store.upsert(
+            videoId: "subtle_scene",
+            sourceId: "s1",
+            passLevel: VectorIndexActor.passDeep,
+            entries: [
+                (25_000, .deepSceneFrame, vecWithCosine(0.17)),
+            ]
+        )
+
+        let hits = await store.search(queryVector: query, activeSourceId: nil, lockedSourceIds: [], queryIsText: true, minScore: 0.15)
+        #expect(hits.first?.videoId == "visual_win")
+        #expect(hits.first?.matchedTimestampMs == 12_000)
+        #expect(hits.first?.kind == .deepSceneFrame)
+        #expect(hits.contains(where: { $0.videoId == "subtle_scene" && $0.matchedTimestampMs == 25_000 }))
+        #expect(!hits.contains(where: { $0.videoId == "title_noise" }))
+    }
 }

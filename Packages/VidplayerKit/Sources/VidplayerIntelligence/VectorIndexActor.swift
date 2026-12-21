@@ -265,7 +265,8 @@ public actor VectorIndexActor {
         activeSourceId: String?,
         lockedSourceIds: Set<String>,
         excludeVideoId: String? = nil,
-        minScore: Float = 0.22,
+        queryIsText: Bool = true,
+        minScore: Float = 0.15,
         limit: Int = 60
     ) -> [VisualSearchHit] {
         guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
@@ -295,31 +296,129 @@ public actor VectorIndexActor {
             }
         }
 
-        var bestByVideo: [String: VisualSearchHit] = [:]
+        // Separate visual, spoken-quote, and title modalities so Clipstral's text-to-text cosine
+        // band (0.45-0.85) never drowns out text-to-image scene matches (0.14-0.34) or erases timestamps.
+        struct VideoAcc {
+            var bestVisualScore: Float = -.infinity
+            var bestVisualTimestampMs: Int64 = 0
+            var bestVisualKind: VectorKind = .deepSceneFrame
+            var bestSpokenScore: Float = -.infinity
+            var bestSpokenTimestampMs: Int64 = 0
+            var bestTitleScore: Float = -.infinity
+        }
+
+        var accByVideo: [String: VideoAcc] = [:]
+        accByVideo.reserveCapacity(min(rowCount, limit * 4))
+
         for i in 0 ..< rowCount {
             let score = scores[i]
-            if !score.isFinite || score < minScore { continue }
+            if !score.isFinite { continue }
             let rec = records[i]
             if rec.videoId == excludeVideoId { continue }
             if lockedSourceIds.contains(rec.sourceId) { continue }
             if let activeSourceId, rec.sourceId != activeSourceId { continue }
 
-            let hit = VisualSearchHit(
-                videoId: rec.videoId,
-                score: score,
-                matchedTimestampMs: rec.timestampMs,
-                kind: rec.kind
-            )
-            if let existing = bestByVideo[rec.videoId] {
-                if hit.score > existing.score {
-                    bestByVideo[rec.videoId] = hit
+            var acc = accByVideo[rec.videoId] ?? VideoAcc()
+            switch rec.kind {
+            case .deepSceneFrame, .thumbnail, .temporalClip:
+                let better = score > acc.bestVisualScore + 0.005
+                    || (rec.kind == .deepSceneFrame && acc.bestVisualKind != .deepSceneFrame && score >= acc.bestVisualScore - 0.01)
+                if better {
+                    acc.bestVisualScore = score
+                    acc.bestVisualTimestampMs = rec.timestampMs
+                    acc.bestVisualKind = rec.kind
                 }
-            } else {
-                bestByVideo[rec.videoId] = hit
+            case .spokenQuote:
+                if queryIsText && score > acc.bestSpokenScore {
+                    acc.bestSpokenScore = score
+                    acc.bestSpokenTimestampMs = rec.timestampMs
+                }
+            case .titleMetadata:
+                if queryIsText && score > acc.bestTitleScore {
+                    acc.bestTitleScore = score
+                }
+            }
+            accByVideo[rec.videoId] = acc
+        }
+
+        let spokenMinThreshold: Float = 0.56
+        let titleOnlyMinThreshold: Float = 0.62
+
+        var results: [VisualSearchHit] = []
+        results.reserveCapacity(accByVideo.count)
+
+        for (videoId, acc) in accByVideo {
+            if !queryIsText {
+                guard acc.bestVisualScore >= minScore else { continue }
+                results.append(
+                    VisualSearchHit(
+                        videoId: videoId,
+                        score: min(max(acc.bestVisualScore, 0), 1),
+                        matchedTimestampMs: acc.bestVisualTimestampMs,
+                        kind: acc.bestVisualKind
+                    )
+                )
+                continue
+            }
+
+            let hasVisual = acc.bestVisualScore >= minScore
+            let hasSpoken = acc.bestSpokenScore >= spokenMinThreshold
+            let hasStrongTitle = acc.bestTitleScore >= titleOnlyMinThreshold
+
+            guard hasVisual || hasSpoken || hasStrongTitle else { continue }
+
+            let calibratedSpoken: Float = hasSpoken
+                ? 0.20 + min(max((acc.bestSpokenScore - spokenMinThreshold) / 0.34, 0), 1) * 0.18
+                : -.infinity
+
+            let titleBoost: Float = acc.bestTitleScore > 0.48
+                ? min(max((acc.bestTitleScore - 0.48) / 0.37, 0), 1) * 0.035
+                : 0
+
+            if hasVisual {
+                let visualFinal = acc.bestVisualScore + titleBoost
+                if calibratedSpoken > visualFinal + 0.03 {
+                    results.append(
+                        VisualSearchHit(
+                            videoId: videoId,
+                            score: min(max(calibratedSpoken, 0), 1),
+                            matchedTimestampMs: acc.bestSpokenTimestampMs,
+                            kind: .spokenQuote
+                        )
+                    )
+                } else {
+                    results.append(
+                        VisualSearchHit(
+                            videoId: videoId,
+                            score: min(max(visualFinal, 0), 1),
+                            matchedTimestampMs: acc.bestVisualTimestampMs,
+                            kind: acc.bestVisualKind
+                        )
+                    )
+                }
+            } else if hasSpoken {
+                results.append(
+                    VisualSearchHit(
+                        videoId: videoId,
+                        score: min(max(calibratedSpoken, 0), 1),
+                        matchedTimestampMs: acc.bestSpokenTimestampMs,
+                        kind: .spokenQuote
+                    )
+                )
+            } else if hasStrongTitle {
+                let calibratedTitle = 0.14 + min(max((acc.bestTitleScore - titleOnlyMinThreshold) / 0.33, 0), 1) * 0.08
+                results.append(
+                    VisualSearchHit(
+                        videoId: videoId,
+                        score: min(max(calibratedTitle, 0), 1),
+                        matchedTimestampMs: -1,
+                        kind: .titleMetadata
+                    )
+                )
             }
         }
 
-        return bestByVideo.values
+        return results
             .sorted { $0.score > $1.score }
             .prefix(limit)
             .map { $0 }
@@ -328,16 +427,21 @@ public actor VectorIndexActor {
     public func searchWithinVideo(
         videoId: String,
         queryVector: [Float],
-        minScore: Float = 0.20,
+        minScore: Float = 0.14,
         limit: Int = 20
     ) -> [VisualSearchHit] {
         guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
         let normalizedQuery = Self.l2Normalize(queryVector)
-        let matchingRecords = records.filter {
-            $0.videoId == videoId && ($0.kind == .deepSceneFrame || $0.kind == .spokenQuote) && $0.timestampMs >= 0
+        let candidateOffsets = offsetsByVideoId[videoId] ?? []
+        let matchingRecords = candidateOffsets.compactMap { off -> VectorRecord? in
+            guard off < records.count else { return nil }
+            let rec = records[off]
+            guard (rec.kind == .deepSceneFrame || rec.kind == .spokenQuote) && rec.timestampMs >= 0 else { return nil }
+            return rec
         }
         guard !matchingRecords.isEmpty else { return [] }
 
+        let spokenMin: Float = 0.55
         var hits: [VisualSearchHit] = []
         for rec in matchingRecords {
             let start = rec.offset * Self.dimension
@@ -347,7 +451,20 @@ public actor VectorIndexActor {
                     vDSP_dotpr(matPtr.baseAddress! + start, 1, qPtr.baseAddress!, 1, &dot, vDSP_Length(Self.dimension))
                 }
             }
-            if dot.isFinite && dot >= minScore {
+            guard dot.isFinite else { continue }
+            if rec.kind == .spokenQuote {
+                if dot >= spokenMin {
+                    let calibrated = 0.20 + min(max((dot - spokenMin) / 0.35, 0), 1) * 0.18
+                    hits.append(
+                        VisualSearchHit(
+                            videoId: rec.videoId,
+                            score: calibrated,
+                            matchedTimestampMs: rec.timestampMs,
+                            kind: rec.kind
+                        )
+                    )
+                }
+            } else if dot >= minScore {
                 hits.append(
                     VisualSearchHit(
                         videoId: rec.videoId,
