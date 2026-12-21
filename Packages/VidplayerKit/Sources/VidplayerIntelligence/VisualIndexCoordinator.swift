@@ -172,7 +172,7 @@ public final class VisualIndexCoordinator {
                         let thumbPath: String? = if let existing = video.thumbnailPath {
                             existing
                         } else {
-                            await repository.ensureThumbnail(for: video).0
+                            await repository.ensureThumbnail(for: video).thumbnailPath
                         }
                         if let thumbPath, let cg = loadCGImage(path: thumbPath),
                            let imgVec = try? await engine.embedImage(
@@ -302,6 +302,20 @@ public final class VisualIndexCoordinator {
             lockedSourceIds: lockedSourceIds,
             minScore: 0.22
         )
+    }
+
+    public func searchWithinVideo(videoId: String, query: String) async -> [VisualSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, modelState.status == .ready else { return [] }
+        isInteractiveSearchActive = true
+        defer { isInteractiveSearchActive = false }
+        let prefs = await preferences.loadPreferences()
+        guard let vec = try? await engine.embedText(
+            trimmed,
+            variantID: prefs.clipstralVariantID,
+            preferANE: prefs.preferNeuralEngineVision
+        ) else { return [] }
+        return await vectorStore.searchWithinVideo(videoId: videoId, queryVector: vec, minScore: 0.20, limit: 20)
     }
 
     public func searchByImage(

@@ -267,6 +267,42 @@ public actor VectorIndexActor {
             .map { $0 }
     }
 
+    public func searchWithinVideo(
+        videoId: String,
+        queryVector: [Float],
+        minScore: Float = 0.20,
+        limit: Int = 20
+    ) -> [VisualSearchHit] {
+        guard !records.isEmpty, queryVector.count == Self.dimension else { return [] }
+        let normalizedQuery = Self.l2Normalize(queryVector)
+        let matchingRecords = records.filter {
+            $0.videoId == videoId && ($0.kind == .deepSceneFrame || $0.kind == .spokenQuote) && $0.timestampMs >= 0
+        }
+        guard !matchingRecords.isEmpty else { return [] }
+
+        var hits: [VisualSearchHit] = []
+        for rec in matchingRecords {
+            let start = rec.offset * Self.dimension
+            var dot: Float = 0
+            matrix.withUnsafeBufferPointer { matPtr in
+                normalizedQuery.withUnsafeBufferPointer { qPtr in
+                    vDSP_dotpr(matPtr.baseAddress! + start, 1, qPtr.baseAddress!, 1, &dot, vDSP_Length(Self.dimension))
+                }
+            }
+            if dot >= minScore {
+                hits.append(
+                    VisualSearchHit(
+                        videoId: rec.videoId,
+                        score: dot,
+                        matchedTimestampMs: rec.timestampMs,
+                        kind: rec.kind
+                    )
+                )
+            }
+        }
+        return hits.sorted { $0.score > $1.score }.prefix(limit).map { $0 }
+    }
+
     public func representativeVector(for videoId: String) -> [Float]? {
         let preferred = records.first { $0.videoId == videoId && $0.kind == .temporalClip }
             ?? records.first { $0.videoId == videoId && $0.kind == .thumbnail }
