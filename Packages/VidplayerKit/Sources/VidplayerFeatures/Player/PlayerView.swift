@@ -117,10 +117,12 @@ public struct CinemaPlayerView: View {
             }
             return .handled
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "qQfFtTmM,.")) { press in
+        .onKeyPress(characters: CharacterSet(charactersIn: "qQfFtTmMpP,.")) { press in
             switch press.characters.lowercased() {
             case "q": vm.toggleQueueSidebar()
-            case "f", "t": vm.toggleDisplayMode()
+            case "f": vm.toggleNativeFullScreen()
+            case "t": vm.toggleDisplayMode()
+            case "p": vm.toggleAlwaysOnTop()
             case "m": vm.toggleMute()
             case ",": vm.controller.stepFrame(forward: false)
             case ".": vm.controller.stepFrame(forward: true)
@@ -171,11 +173,33 @@ public struct CinemaPlayerView: View {
             Spacer()
 
             HStack(spacing: 8) {
+                topPillButton(icon: "sparkle.magnifyingglass", label: "Scenes", highlighted: vm.activePopover == .inVideoSearch) {
+                    vm.activePopover = vm.activePopover == .inVideoSearch ? .none : .inVideoSearch
+                }
+                .popover(isPresented: Binding(
+                    get: { vm.activePopover == .inVideoSearch },
+                    set: { if !$0 { vm.activePopover = .none } }
+                )) {
+                    inVideoSearchPopover(vm: vm)
+                }
+
                 topPillButton(
-                    icon: vm.displayMode == .theater ? "arrow.up.left.and.arrow.down.right" : "rectangle.inset.filled",
+                    icon: vm.isAlwaysOnTop ? "pip.exit" : "pip.enter",
+                    label: "Float",
+                    highlighted: vm.isAlwaysOnTop
+                ) {
+                    vm.toggleAlwaysOnTop()
+                }
+
+                topPillButton(
+                    icon: vm.displayMode == .theater ? "rectangle.expand.vertical" : "rectangle.inset.filled",
                     label: vm.displayMode.label
                 ) {
                     vm.toggleDisplayMode()
+                }
+
+                topPillButton(icon: "arrow.up.left.and.arrow.down.right", label: "Full") {
+                    vm.toggleNativeFullScreen()
                 }
 
                 topPillButton(icon: "captions.bubble", label: "Tracks & AI") {
@@ -204,7 +228,8 @@ public struct CinemaPlayerView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.top, 30)
+        .padding(.bottom, 14)
         .background(
             LinearGradient(colors: [Color.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
         )
@@ -809,6 +834,35 @@ public struct CinemaPlayerView: View {
                         set: { v in vm.updatePictureConfig { $0.ambientGlowEnabled = v } }
                     )
                 )
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Brightness: \(Int((vm.pictureConfig.brightness * 100).rounded()))%")
+                        .font(.caption2).foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    Slider(
+                        value: Binding(
+                            get: { vm.pictureConfig.brightness },
+                            set: { v in vm.updatePictureConfig { $0.brightness = v } }
+                        ),
+                        in: -0.4 ... 0.4
+                    )
+                    Text("Contrast: \(Int((vm.pictureConfig.contrast * 100).rounded()))%")
+                        .font(.caption2).foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    Slider(
+                        value: Binding(
+                            get: { vm.pictureConfig.contrast },
+                            set: { v in vm.updatePictureConfig { $0.contrast = v } }
+                        ),
+                        in: 0.5 ... 1.6
+                    )
+                    Text("Saturation: \(Int((vm.pictureConfig.saturation * 100).rounded()))%")
+                        .font(.caption2).foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    Slider(
+                        value: Binding(
+                            get: { vm.pictureConfig.saturation },
+                            set: { v in vm.updatePictureConfig { $0.saturation = v } }
+                        ),
+                        in: 0.0 ... 1.8
+                    )
+                }
                 HStack(spacing: 8) {
                     Button("Rotate 90°") { vm.transform = vm.transform.rotatedClockwise }.buttonStyle(.bordered)
                     Button("Flip H") { vm.transform.flipHorizontal.toggle() }.buttonStyle(.bordered)
@@ -822,6 +876,31 @@ public struct CinemaPlayerView: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                }
+
+                Divider().overlay(VidplayerTheme.hairline)
+
+                // Audio Equalizer & Volume Boost
+                Text("Audio EQ & Boost").font(.headline)
+                Picker(
+                    "Equalizer",
+                    selection: Binding(get: { vm.eqPreset }, set: { vm.setEqPreset($0) })
+                ) {
+                    ForEach(EqualizerPreset.allCases) { preset in
+                        Text(preset.rawValue).tag(preset)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Volume Boost (libmpv): \(vm.audioBoostPercent)%")
+                        .font(.caption2).foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    Slider(
+                        value: Binding(
+                            get: { Double(vm.audioBoostPercent) },
+                            set: { vm.setAudioBoost(Int($0)) }
+                        ),
+                        in: 100 ... 200,
+                        step: 10
+                    )
                 }
 
                 Divider().overlay(VidplayerTheme.hairline)
@@ -850,7 +929,70 @@ public struct CinemaPlayerView: View {
             }
             .padding(16)
         }
-        .frame(width: 360, height: 500)
+        .frame(width: 360, height: 540)
+        .background(VidplayerTheme.surfaceLow)
+    }
+
+    // MARK: - In-Video Scene & Quote Jump Search Popover
+
+    private func inVideoSearchPopover(vm: PlayerViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "sparkles").foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                Text("Jump to Scene or Quote")
+                    .font(.headline)
+                    .foregroundStyle(VidplayerTheme.onSurface)
+            }
+
+            HStack(spacing: 6) {
+                TextField(
+                    "Describe a moment or spoken quote…",
+                    text: Binding(
+                        get: { vm.inVideoSearchText },
+                        set: { vm.updateInVideoSearch($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                if vm.isSearchingInVideo {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if vm.indexCoordinator.modelState.status != .ready {
+                Text("Download Mistral Clipstral in AI Hub to search inside videos.")
+                    .font(.caption)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            } else if vm.inVideoSearchHits.isEmpty && !vm.inVideoSearchText.isEmpty && !vm.isSearchingInVideo {
+                Text("No indexed scene timestamps matched yet.")
+                    .font(.caption)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(vm.inVideoSearchHits) { hit in
+                            Button {
+                                vm.seekTo(hit.matchedTimestampMs, exact: true)
+                            } label: {
+                                HStack {
+                                    VisualMatchPill(hit: hit)
+                                    Text(hit.kind == .spokenQuote ? "Spoken Quote" : "Visual Scene")
+                                        .font(.caption)
+                                        .foregroundStyle(VidplayerTheme.onSurface)
+                                    Spacer()
+                                    Image(systemName: "arrow.right.circle.fill")
+                                        .foregroundStyle(VidplayerTheme.accentPeach)
+                                }
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 9).fill(VidplayerTheme.surface))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 340, height: 340)
         .background(VidplayerTheme.surfaceLow)
     }
 }

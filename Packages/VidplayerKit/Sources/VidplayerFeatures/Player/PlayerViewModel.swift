@@ -11,6 +11,7 @@ public enum PlayerPopoverKind: Equatable, Sendable {
     case none
     case tracks
     case tools
+    case inVideoSearch
 }
 
 @MainActor
@@ -25,11 +26,18 @@ public final class PlayerViewModel {
 
     private let filmstripService = FilmstripService()
     private let sleepAssertion = DisplaySleepAssertion()
+    private let nowPlaying = NowPlayingBridge()
 
     public private(set) var currentVideo: VideoItem?
     public private(set) var queue: [VideoItem] = []
     public private(set) var currentIndex: Int = 0
     public private(set) var lockedSourceIds: Set<String> = []
+    public var isAlwaysOnTop: Bool = false
+
+    public var inVideoSearchText: String = ""
+    public private(set) var inVideoSearchHits: [VisualSearchHit] = []
+    public private(set) var isSearchingInVideo: Bool = false
+    private var inVideoSearchTask: Task<Void, Never>?
 
     public var displayMode: PlayerDisplayMode = .theater
     public var resizeMode: ResizeMode = .fit
@@ -107,6 +115,14 @@ public final class PlayerViewModel {
         speechService.onDubbingAudioDuckChanged = { [weak self] ducked in
             self?.controller.setAudioDuckedForDub(ducked)
         }
+        nowPlaying.onPlay = { [weak self] in self?.controller.play() }
+        nowPlaying.onPause = { [weak self] in self?.controller.pause() }
+        nowPlaying.onTogglePlayPause = { [weak self] in self?.togglePlayPause() }
+        nowPlaying.onNextTrack = { [weak self] in self?.playNext() }
+        nowPlaying.onPreviousTrack = { [weak self] in self?.playPrevious() }
+        nowPlaying.onSeekToMs = { [weak self] ms in self?.seekTo(ms, exact: true) }
+        nowPlaying.onSkipByMs = { [weak self] delta in self?.controller.seek(byMs: delta) }
+        nowPlaying.activate()
     }
 
     public func open(
@@ -172,12 +188,21 @@ public final class PlayerViewModel {
         monitorTask = nil
         autoHideTask?.cancel()
         queueSearchTask?.cancel()
+        inVideoSearchTask?.cancel()
         filmstripTask?.cancel()
         sleepAssertion.setPreventSleep(false)
+        WindowBridge.shared.setCursorHidden(false)
+        if isAlwaysOnTop {
+            isAlwaysOnTop = false
+            WindowBridge.shared.setAlwaysOnTop(false)
+        }
+        nowPlaying.clear()
         speechService.stopDubbing()
         Task { await persistCurrentProgress() }
         controller.stop()
         currentVideo = nil
+        inVideoSearchText = ""
+        inVideoSearchHits = []
         activePopover = .none
     }
 
@@ -214,6 +239,7 @@ public final class PlayerViewModel {
         )
         controller.setSubtitleDelayMs(subtitleStyle.delayMs)
         controller.setAudioBoostPercent(audioBoostPercent)
+        controller.setEqualizerPreset(eqPreset)
         await repository.db.markVideoViewed(videoId: video.id)
 
         if let url = video.url {
@@ -307,6 +333,16 @@ public final class PlayerViewModel {
         Task {
             _ = await preferences.updatePreferences { $0.displayMode = mode }
         }
+    }
+
+    public func toggleNativeFullScreen() {
+        WindowBridge.shared.toggleNativeFullScreen()
+    }
+
+    public func toggleAlwaysOnTop() {
+        isAlwaysOnTop.toggle()
+        WindowBridge.shared.setAlwaysOnTop(isAlwaysOnTop)
+        onToast?(isAlwaysOnTop ? "Floating Always-on-Top enabled" : "Floating mode disabled")
     }
 
     public func cycleResizeMode() {
@@ -520,8 +556,30 @@ public final class PlayerViewModel {
 
     public func setEqPreset(_ preset: EqualizerPreset) {
         eqPreset = preset
+        controller.setEqualizerPreset(preset)
         Task {
             _ = await preferences.updatePreferences { $0.eqPreset = preset }
+        }
+    }
+
+    public func updateInVideoSearch(_ value: String) {
+        inVideoSearchText = value
+        inVideoSearchTask?.cancel()
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, let videoId = currentVideo?.id else {
+            inVideoSearchHits = []
+            isSearchingInVideo = false
+            return
+        }
+        guard indexCoordinator.modelState.status == .ready else { return }
+        isSearchingInVideo = true
+        inVideoSearchTask = Task {
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            let hits = await indexCoordinator.searchWithinVideo(videoId: videoId, query: trimmed)
+            guard !Task.isCancelled else { return }
+            inVideoSearchHits = hits
+            isSearchingInVideo = false
         }
     }
 
@@ -617,12 +675,16 @@ public final class PlayerViewModel {
 
     public func revealControlsTemporarily() {
         showControls = true
+        WindowBridge.shared.setCursorHidden(false)
         autoHideTask?.cancel()
         autoHideTask = Task {
             try? await Task.sleep(for: .seconds(3.4))
             if !Task.isCancelled && controller.isPlaying && activePopover == .none && !isHoveringScrubber {
                 withAnimation(.easeOut(duration: 0.25)) {
                     showControls = false
+                }
+                if WindowBridge.shared.isNativeFullScreen {
+                    WindowBridge.shared.setCursorHidden(true)
                 }
             }
         }
@@ -652,6 +714,15 @@ public final class PlayerViewModel {
             while !Task.isCancelled {
                 if let self {
                     self.sleepAssertion.setPreventSleep(self.controller.isPlaying)
+                    if let video = self.currentVideo {
+                        self.nowPlaying.update(
+                            video: video,
+                            positionMs: self.controller.positionMs,
+                            durationMs: self.controller.durationMs,
+                            isPlaying: self.controller.isPlaying,
+                            rate: self.playbackSpeed
+                        )
+                    }
 
                     // A-B Loop enforcement
                     if self.abLoop.isActive,
