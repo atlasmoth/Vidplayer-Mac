@@ -10,6 +10,8 @@ public struct CinemaPlayerView: View {
     @State private var isDraggingScrubber = false
     @State private var dragScrubMs: Int64 = 0
     @State private var newBookmarkLabel = ""
+    @State private var liveMagnification: CGFloat = 1.0
+    @State private var livePanOffset: CGSize = .zero
 
     public init(container: AppContainer) {
         self.container = container
@@ -28,12 +30,16 @@ public struct CinemaPlayerView: View {
                     Color.black.ignoresSafeArea()
                 }
 
-                // Video Surface with Picture Filters & Transform
+                // Video Surface with Picture Filters, Pinch-to-Zoom/Pan, Transform & Hold-for-2x
                 AdaptiveVideoSurface(controller: ctrl, resizeMode: vm.resizeMode)
                     .rotationEffect(.degrees(Double(vm.transform.rotationDegrees)))
                     .scaleEffect(
-                        x: vm.transform.flipHorizontal ? -1 : 1,
-                        y: vm.transform.flipVertical ? -1 : 1
+                        x: (vm.transform.flipHorizontal ? -1 : 1) * vm.canvasZoom * liveMagnification,
+                        y: (vm.transform.flipVertical ? -1 : 1) * vm.canvasZoom * liveMagnification
+                    )
+                    .offset(
+                        x: vm.canvasPan.width + livePanOffset.width,
+                        y: vm.canvasPan.height + livePanOffset.height
                     )
                     .brightness(vm.pictureConfig.brightness)
                     .contrast(vm.pictureConfig.contrast)
@@ -42,31 +48,121 @@ public struct CinemaPlayerView: View {
                     .clipShape(RoundedRectangle(cornerRadius: vm.displayMode == .theater ? 16 : 0, style: .continuous))
                     .shadow(color: .black.opacity(0.6), radius: vm.displayMode == .theater ? 32 : 0)
                     .contentShape(Rectangle())
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { val in
+                                liveMagnification = val.magnification
+                            }
+                            .onEnded { val in
+                                vm.canvasZoom = min(max(vm.canvasZoom * val.magnification, 1.0), 3.0)
+                                liveMagnification = 1.0
+                                if vm.canvasZoom <= 1.02 { vm.canvasPan = .zero }
+                                vm.showOSD("\(Int((vm.canvasZoom * 100).rounded()))%", icon: "magnifyingglass")
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { val in
+                                if vm.canvasZoom > 1.02 {
+                                    livePanOffset = val.translation
+                                }
+                            }
+                            .onEnded { val in
+                                if vm.canvasZoom > 1.02 {
+                                    vm.canvasPan = CGSize(
+                                        width: vm.canvasPan.width + val.translation.width,
+                                        height: vm.canvasPan.height + val.translation.height
+                                    )
+                                }
+                                livePanOffset = .zero
+                            }
+                    )
                     .onTapGesture(count: 2) {
-                        vm.toggleDisplayMode()
+                        if vm.canvasZoom > 1.02 {
+                            vm.resetZoomPan()
+                        } else {
+                            vm.toggleDisplayMode()
+                        }
                     }
                     .onTapGesture(count: 1) {
                         vm.togglePlayPause()
                     }
+                    .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
+                        vm.setTempSpeedBoost(pressing)
+                    }, perform: {})
 
-                // Subtitle Overlay
-                if let text = ctrl.activeSubtitleText, !text.isEmpty {
-                    VStack {
+                // Dual + Primary Subtitle Overlay
+                if (ctrl.activeSubtitleText?.isEmpty == false) || (ctrl.secondarySubtitleText?.isEmpty == false) {
+                    VStack(spacing: 6) {
                         Spacer()
-                        Text(text)
-                            .font(.system(size: 19 * vm.subtitleStyle.fontScale, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.black.opacity(vm.subtitleStyle.backgroundOpacity))
-                            )
-                            .padding(.horizontal, 48)
-                            .padding(.bottom, vm.showControls ? 128 : vm.subtitleStyle.bottomMarginPt)
+                        if let sec = ctrl.secondarySubtitleText, !sec.isEmpty {
+                            Text(sec)
+                                .font(.system(size: 16 * vm.subtitleStyle.fontScale, weight: .medium, design: .rounded))
+                                .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.black.opacity(vm.subtitleStyle.backgroundOpacity * 0.85))
+                                )
+                        }
+                        if let text = ctrl.activeSubtitleText, !text.isEmpty {
+                            Text(text)
+                                .font(.system(size: 19 * vm.subtitleStyle.fontScale, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.black.opacity(vm.subtitleStyle.backgroundOpacity))
+                                )
+                        }
+                    }
+                    .padding(.horizontal, 48)
+                    .padding(.bottom, vm.showControls ? 128 : vm.subtitleStyle.bottomMarginPt)
+                    .allowsHitTesting(false)
+                }
+
+                // Translucent OSD Feedback Pill (Volume, Seek, Speed, Zoom, Shader, 2x Hold)
+                if let osd = vm.osdText {
+                    VStack {
+                        HStack(spacing: 8) {
+                            if let icon = vm.osdIcon {
+                                Image(systemName: icon)
+                                    .foregroundStyle(VidplayerTheme.accentPeach)
+                            }
+                            Text(osd)
+                                .font(.callout.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.black.opacity(0.78))
+                                .overlay(Capsule().strokeBorder(VidplayerTheme.hairline))
+                        )
+                        .padding(.top, 82)
+                        Spacer()
                     }
                     .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+
+                // Real-Time Media Info HUD (I)
+                if vm.showMediaInfoHUD {
+                    VStack {
+                        HStack {
+                            mediaInfoHUDCard(stats: vm.mediaStats)
+                            Spacer()
+                        }
+                        .padding(.top, 84)
+                        .padding(.leading, 22)
+                        Spacer()
+                    }
+                    .transition(.opacity)
                 }
 
                 if ctrl.isBuffering {
@@ -89,6 +185,22 @@ public struct CinemaPlayerView: View {
                 }
                 .animation(.easeInOut(duration: 0.2), value: vm.showControls)
             }
+            .dropDestination(for: URL.self) { items, _ in
+                guard let first = items.first else { return false }
+                let ext = first.pathExtension.lowercased()
+                if ["srt", "vtt", "ass", "ssa", "sub"].contains(ext) {
+                    vm.handleDroppedSubtitleURL(first)
+                    return true
+                }
+                if ["glsl", "hook"].contains(ext) {
+                    vm.customShaderURL = first
+                    vm.shaderPreset = .custom
+                    vm.controller.setGlslShader(preset: .custom, customURL: first)
+                    vm.showOSD("Loaded \(first.lastPathComponent)", icon: "wand.and.stars")
+                    return true
+                }
+                return false
+            }
             .onContinuousHover { phase in
                 if case .active = phase {
                     vm.revealControlsTemporarily()
@@ -100,15 +212,40 @@ public struct CinemaPlayerView: View {
                 queueSidebar(vm: vm)
                     .frame(width: 330)
                     .transition(.move(edge: .trailing))
+            } else if vm.showTranscriptSidebar {
+                Divider().overlay(VidplayerTheme.hairline)
+                transcriptSidebar(vm: vm)
+                    .frame(width: 330)
+                    .transition(.move(edge: .trailing))
             }
         }
         .background(Color.black)
         .focusable()
-        .onKeyPress(.space) { vm.togglePlayPause(); return .handled }
-        .onKeyPress(.leftArrow) { vm.seekBackward(); return .handled }
-        .onKeyPress(.rightArrow) { vm.seekForward(); return .handled }
-        .onKeyPress(.upArrow) { vm.adjustVolume(by: 0.08); return .handled }
-        .onKeyPress(.downArrow) { vm.adjustVolume(by: -0.08); return .handled }
+        .onKeyPress(.space) {
+            guard vm.activePopover == .none && !vm.showQueueSidebar && !vm.showTranscriptSidebar else { return .ignored }
+            vm.togglePlayPause()
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            guard vm.activePopover == .none else { return .ignored }
+            vm.seekBackward()
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard vm.activePopover == .none else { return .ignored }
+            vm.seekForward()
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard vm.activePopover == .none else { return .ignored }
+            vm.adjustVolume(by: 0.08)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            guard vm.activePopover == .none else { return .ignored }
+            vm.adjustVolume(by: -0.08)
+            return .handled
+        }
         .onKeyPress(.escape) {
             if vm.activePopover != .none {
                 vm.activePopover = .none
@@ -117,12 +254,15 @@ public struct CinemaPlayerView: View {
             }
             return .handled
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "qQfFtTmMpP,.")) { press in
+        .onKeyPress(characters: CharacterSet(charactersIn: "qQfFtTmMpPiIcC,.")) { press in
+            guard vm.activePopover == .none && !vm.showQueueSidebar && !vm.showTranscriptSidebar else { return .ignored }
             switch press.characters.lowercased() {
             case "q": vm.toggleQueueSidebar()
             case "f": vm.toggleNativeFullScreen()
             case "t": vm.toggleDisplayMode()
-            case "p": vm.toggleAlwaysOnTop()
+            case "p": vm.toggleNativePiP()
+            case "i": vm.toggleMediaInfoHUD()
+            case "c": vm.toggleTranscriptSidebar()
             case "m": vm.toggleMute()
             case ",": vm.controller.stepFrame(forward: false)
             case ".": vm.controller.stepFrame(forward: true)
@@ -184,11 +324,33 @@ public struct CinemaPlayerView: View {
                 }
 
                 topPillButton(
-                    icon: vm.isAlwaysOnTop ? "pip.exit" : "pip.enter",
-                    label: "Float",
-                    highlighted: vm.isAlwaysOnTop
+                    icon: ctrl.isPiPActive ? "pip.exit" : "pip.enter",
+                    label: "PiP",
+                    highlighted: ctrl.isPiPActive || vm.isAlwaysOnTop
                 ) {
-                    vm.toggleAlwaysOnTop()
+                    vm.toggleNativePiP()
+                }
+
+                topPillButton(
+                    icon: "text.quote",
+                    label: "CueJump",
+                    highlighted: vm.showTranscriptSidebar
+                ) {
+                    vm.toggleTranscriptSidebar()
+                }
+
+                topPillButton(
+                    icon: "info.circle",
+                    label: "Info",
+                    highlighted: vm.showMediaInfoHUD
+                ) {
+                    vm.toggleMediaInfoHUD()
+                }
+
+                if ctrl.activeBackend == .avFoundation {
+                    AirPlayRoutePickerView(player: ctrl.avBackend.player)
+                        .frame(width: 28, height: 28)
+                        .help("AirPlay 2")
                 }
 
                 topPillButton(
@@ -654,6 +816,65 @@ public struct CinemaPlayerView: View {
                     .buttonStyle(.plain)
                 }
 
+                // Secondary Subtitle (Dual Subtitle Mode)
+                if !ctrl.subtitleTracks.isEmpty {
+                    Divider().overlay(VidplayerTheme.hairline)
+                    Text("Secondary Subtitle (Dual Mode)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    Picker(
+                        "Second Track",
+                        selection: Binding(
+                            get: { vm.secondarySubtitleId ?? "" },
+                            set: { id in
+                                let match = ctrl.subtitleTracks.first { $0.id == id }
+                                vm.selectSecondarySubtitle(match)
+                            }
+                        )
+                    ) {
+                        Text("Off").tag("")
+                        ForEach(ctrl.subtitleTracks) { track in
+                            Text(track.label).tag(track.id)
+                        }
+                    }
+                }
+
+                // Online Subtitle Search (OpenSubtitles)
+                Divider().overlay(VidplayerTheme.hairline)
+                Text("Search Online Subtitles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                HStack(spacing: 6) {
+                    TextField(
+                        "Movie or episode title…",
+                        text: Binding(get: { vm.onlineSubQuery }, set: { vm.onlineSubQuery = $0 })
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    Button {
+                        vm.searchOnlineSubtitles()
+                    } label: {
+                        if vm.isSearchingOnlineSubs {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Search")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(vm.isSearchingOnlineSubs)
+                }
+                ForEach(vm.onlineSubResults.prefix(6)) { res in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(res.fileName).font(.caption).lineLimit(1)
+                            Text(res.language).font(.caption2).foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        }
+                        Spacer()
+                        Button("Attach") { vm.downloadAndAttachOnlineSubtitle(res) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                }
+
                 // Offline Apple Silicon Speech-to-Text
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
@@ -880,8 +1101,22 @@ public struct CinemaPlayerView: View {
 
                 Divider().overlay(VidplayerTheme.hairline)
 
-                // Audio Equalizer & Volume Boost
-                Text("Audio EQ & Boost").font(.headline)
+                // Audio Equalizer, Boost & CoreAudio Output Device
+                Text("Audio EQ, Boost & Output").font(.headline)
+                Picker(
+                    "Output Device",
+                    selection: Binding(
+                        get: { vm.selectedAudioDeviceUID ?? "" },
+                        set: { uid in vm.selectAudioOutputDevice(uid: uid.isEmpty ? nil : uid) }
+                    )
+                ) {
+                    Text("System Default").tag("")
+                    ForEach(vm.audioOutputDevices) { dev in
+                        Text(dev.isDefault ? "\(dev.name) (Default)" : dev.name).tag(dev.uid)
+                    }
+                }
+                .onAppear { vm.refreshAudioOutputDevices() }
+
                 Picker(
                     "Equalizer",
                     selection: Binding(get: { vm.eqPreset }, set: { vm.setEqPreset($0) })
@@ -902,6 +1137,35 @@ public struct CinemaPlayerView: View {
                         step: 10
                     )
                 }
+
+                Divider().overlay(VidplayerTheme.hairline)
+
+                // Cinephile Pipeline: GLSL Shaders, Auto-Crop Black Bars, Deinterlace
+                Text("Shaders, Crop & Deinterlace (mpv)").font(.headline)
+                Picker(
+                    "GLSL Video Shader",
+                    selection: Binding(get: { vm.shaderPreset }, set: { vm.selectGlslShader($0) })
+                ) {
+                    ForEach(GlslShaderPreset.allCases) { preset in
+                        Text(preset.rawValue).tag(preset)
+                    }
+                }
+                Picker(
+                    "Aspect / Black-Bar Crop",
+                    selection: Binding(get: { vm.aspectCropMode }, set: { vm.setAspectCrop($0) })
+                ) {
+                    ForEach(AspectCropMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                Toggle(
+                    "Deinterlace",
+                    isOn: Binding(get: { vm.deinterlaceEnabled }, set: { vm.setDeinterlace($0) })
+                )
+                Toggle(
+                    "Float Window Always-on-Top",
+                    isOn: Binding(get: { vm.isAlwaysOnTop }, set: { _ in vm.toggleAlwaysOnTop() })
+                )
 
                 Divider().overlay(VidplayerTheme.hairline)
 
@@ -993,6 +1257,115 @@ public struct CinemaPlayerView: View {
         }
         .padding(16)
         .frame(width: 340, height: 340)
+        .background(VidplayerTheme.surfaceLow)
+    }
+
+    // MARK: - Real-Time Media Info HUD (I)
+
+    private func mediaInfoHUDCard(stats: MediaStatsSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.path.ecg")
+                    .foregroundStyle(VidplayerTheme.accentPeach)
+                Text("Media Inspector · \(stats.backend.rawValue)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                statRow("Video", "\(stats.videoCodec) · \(stats.resolution)")
+                statRow("Frame Rate", stats.fps > 0 ? String(format: "%.2f fps", stats.fps) : "—")
+                statRow("Bitrate", stats.bitrateKbps > 0 ? "\(stats.bitrateKbps) kbps" : "—")
+                statRow("Color / HDR", stats.colorSpace)
+                statRow("HW Decoder", stats.hwDecoder)
+                statRow("Dropped", "\(stats.droppedFrames) frames")
+                statRow("Audio", "\(stats.audioCodec) · \(stats.audioChannels)ch")
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.black.opacity(0.80))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(VidplayerTheme.hairline))
+        )
+    }
+
+    private func statRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            Text(value)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white)
+        }
+    }
+
+    // MARK: - Clickable Subtitle Transcript / CueJump Sidebar
+
+    private func transcriptSidebar(vm: PlayerViewModel) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Subtitle CueJump", systemImage: "text.quote")
+                    .font(.headline)
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                Spacer()
+                Text("\(vm.filteredTranscriptCues.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            }
+            .padding(14)
+
+            TextField(
+                "Filter dialogue lines…",
+                text: Binding(get: { vm.transcriptFilterText }, set: { vm.transcriptFilterText = $0 })
+            )
+            .textFieldStyle(.roundedBorder)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
+            Divider().overlay(VidplayerTheme.hairline)
+
+            if vm.filteredTranscriptCues.isEmpty {
+                Spacer()
+                Text("Load an .srt/.vtt subtitle (or generate Offline Subtitles) to browse & click any line.")
+                    .font(.caption)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+                    .padding(20)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        let curMs = vm.controller.positionMs
+                        ForEach(vm.filteredTranscriptCues) { cue in
+                            let isActive = curMs >= cue.startMs && curMs <= cue.endMs
+                            Button {
+                                vm.seekTo(cue.startMs, exact: true)
+                            } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(VideoFormatting.duration(cue.startMs))
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(isActive ? VidplayerTheme.accentPeach : VidplayerTheme.aiPeriwinkle)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(cue.text)
+                                        .font(.caption)
+                                        .foregroundStyle(isActive ? .white : VidplayerTheme.onSurface)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(isActive ? VidplayerTheme.accentPeachDeep.opacity(0.55) : Color.clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+        }
         .background(VidplayerTheme.surfaceLow)
     }
 }

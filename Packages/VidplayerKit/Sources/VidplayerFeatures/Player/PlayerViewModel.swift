@@ -27,6 +27,8 @@ public final class PlayerViewModel {
     private let filmstripService = FilmstripService()
     private let sleepAssertion = DisplaySleepAssertion()
     private let nowPlaying = NowPlayingBridge()
+    private let scrollMonitor = PlayerScrollMonitor()
+    public let networkMedia: NetworkMediaService
 
     public private(set) var currentVideo: VideoItem?
     public private(set) var queue: [VideoItem] = []
@@ -34,10 +36,38 @@ public final class PlayerViewModel {
     public private(set) var lockedSourceIds: Set<String> = []
     public var isAlwaysOnTop: Bool = false
 
+    // OSD feedback overlay
+    public private(set) var osdText: String?
+    public private(set) var osdIcon: String?
+    private var osdTask: Task<Void, Never>?
+
+    // Media Stats HUD (I)
+    public var showMediaInfoHUD: Bool = false
+    public private(set) var mediaStats = MediaStatsSnapshot()
+
+    // Clickable Subtitle Transcript / CueJump Sidebar
+    public var showTranscriptSidebar: Bool = false
+    public var transcriptFilterText: String = ""
+
+    // Dual Subtitles, Online Subs, Shaders, Crop, Deinterlace, Audio Devices, Zoom/Pan
+    public var secondarySubtitleId: String?
+    public var onlineSubQuery: String = ""
+    public private(set) var onlineSubResults: [OnlineSubtitleResult] = []
+    public private(set) var isSearchingOnlineSubs = false
+    public var audioOutputDevices: [AudioOutputDevice] = []
+    public var selectedAudioDeviceUID: String?
+    public var shaderPreset: GlslShaderPreset = .none
+    public var customShaderURL: URL?
+    public var aspectCropMode: AspectCropMode = .none
+    public var deinterlaceEnabled: Bool = false
+    public var canvasZoom: CGFloat = 1.0
+    public var canvasPan: CGSize = .zero
+
     public var inVideoSearchText: String = ""
     public private(set) var inVideoSearchHits: [VisualSearchHit] = []
     public private(set) var isSearchingInVideo: Bool = false
     private var inVideoSearchTask: Task<Void, Never>?
+    private var horizontalScrollAccumulator: CGFloat = 0
 
     public var displayMode: PlayerDisplayMode = .theater
     public var resizeMode: ResizeMode = .fit
@@ -92,7 +122,8 @@ public final class PlayerViewModel {
         preferences: PreferencesStore,
         indexCoordinator: VisualIndexCoordinator,
         speechService: OfflineSpeechService,
-        lanService: LanContinuityService
+        lanService: LanContinuityService,
+        networkMedia: NetworkMediaService
     ) {
         self.controller = controller
         self.repository = repository
@@ -100,6 +131,7 @@ public final class PlayerViewModel {
         self.indexCoordinator = indexCoordinator
         self.speechService = speechService
         self.lanService = lanService
+        self.networkMedia = networkMedia
 
         controller.onEnded = { [weak self] in
             self?.handlePlaybackEnded()
@@ -152,6 +184,15 @@ public final class PlayerViewModel {
         aiDubVoiceIdentifier = prefs.aiDubVoiceIdentifier
 
         await loadVideo(video, explicitStartMs: explicitStartMs)
+        audioOutputDevices = AudioDeviceBridge.outputDevices()
+        scrollMonitor.start(
+            onHorizontalDelta: { [weak self] dx in
+                self?.handleHorizontalTrackpadScroll(dx)
+            },
+            onVerticalDelta: { [weak self] dy in
+                self?.handleVerticalVolumeScroll(dy)
+            }
+        )
         startMonitorLoop()
         revealControlsTemporarily()
     }
@@ -190,6 +231,8 @@ public final class PlayerViewModel {
         queueSearchTask?.cancel()
         inVideoSearchTask?.cancel()
         filmstripTask?.cancel()
+        osdTask?.cancel()
+        scrollMonitor.stop()
         sleepAssertion.setPreventSleep(false)
         WindowBridge.shared.setCursorHidden(false)
         if isAlwaysOnTop {
@@ -203,11 +246,20 @@ public final class PlayerViewModel {
         currentVideo = nil
         inVideoSearchText = ""
         inVideoSearchHits = []
+        showMediaInfoHUD = false
+        showTranscriptSidebar = false
+        canvasZoom = 1.0
+        canvasPan = .zero
         activePopover = .none
     }
 
     private func loadVideo(_ video: VideoItem, explicitStartMs: Int64?) async {
         currentVideo = video
+        onlineSubQuery = video.title
+        onlineSubResults = []
+        secondarySubtitleId = nil
+        canvasZoom = 1.0
+        canvasPan = .zero
         abLoop = AbLoopState()
         transform = VideoTransformState()
         chapters = []
@@ -270,11 +322,13 @@ public final class PlayerViewModel {
 
     public func seekBackward() {
         controller.seek(byMs: -Int64(seekStepSeconds) * 1_000)
+        showOSD("-\(seekStepSeconds)s", icon: "gobackward.5")
         revealControlsTemporarily()
     }
 
     public func seekForward() {
         controller.seek(byMs: Int64(seekStepSeconds) * 1_000)
+        showOSD("+\(seekStepSeconds)s", icon: "goforward.5")
         revealControlsTemporarily()
     }
 
@@ -287,6 +341,7 @@ public final class PlayerViewModel {
         volume = clamped
         if clamped > 0 && muted { muted = false }
         controller.setVolume(volume, muted: muted)
+        showOSD("\(Int((volume * 100).rounded()))%", icon: muted || volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
         let v = volume
         let m = muted
         Task {
@@ -300,6 +355,7 @@ public final class PlayerViewModel {
     public func toggleMute() {
         muted.toggle()
         controller.setVolume(volume, muted: muted)
+        showOSD(muted ? "Muted" : "\(Int((volume * 100).rounded()))%", icon: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
         let m = muted
         Task {
             _ = await preferences.updatePreferences { $0.muted = m }
@@ -313,6 +369,7 @@ public final class PlayerViewModel {
     public func setPlaybackSpeed(_ rate: Double) {
         playbackSpeed = rate
         controller.setRate(rate)
+        showOSD(String(format: "%.2gx", rate), icon: "speedometer")
         Task {
             _ = await preferences.updatePreferences { $0.playbackSpeed = rate }
         }
@@ -342,7 +399,159 @@ public final class PlayerViewModel {
     public func toggleAlwaysOnTop() {
         isAlwaysOnTop.toggle()
         WindowBridge.shared.setAlwaysOnTop(isAlwaysOnTop)
-        onToast?(isAlwaysOnTop ? "Floating Always-on-Top enabled" : "Floating mode disabled")
+        showOSD(isAlwaysOnTop ? "Float on Top" : "Normal Window", icon: "pip.enter")
+    }
+
+    public func toggleNativePiP() {
+        if controller.isPiPSupported {
+            controller.toggleNativePiP()
+            showOSD("Picture in Picture", icon: "pip")
+        } else {
+            toggleAlwaysOnTop()
+        }
+    }
+
+    public func toggleMediaInfoHUD() {
+        showMediaInfoHUD.toggle()
+        if showMediaInfoHUD {
+            Task { mediaStats = await controller.inspectMediaStats() }
+        }
+    }
+
+    public func toggleTranscriptSidebar() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            showTranscriptSidebar.toggle()
+            if showTranscriptSidebar { showQueueSidebar = false }
+        }
+    }
+
+    public func selectSecondarySubtitle(_ option: SubtitleTrackOption?) {
+        secondarySubtitleId = option?.id
+        controller.selectSecondarySubtitleTrack(option)
+        showOSD(option == nil ? "Secondary Sub Off" : "Dual Sub: \(option!.label)", icon: "captions.bubble")
+    }
+
+    public func handleDroppedSubtitleURL(_ url: URL) {
+        guard let video = currentVideo else { return }
+        Task {
+            await controller.addExternalSubtitle(url: url)
+            await preferences.saveTrackSelection(for: video.id) { sel in
+                sel.subtitleExplicit = true
+                sel.subtitleDisabled = false
+                sel.externalSubtitleURLString = url.absoluteString
+                sel.subtitleLabel = url.lastPathComponent
+            }
+            showOSD("Loaded \(url.lastPathComponent)", icon: "captions.bubble.fill")
+        }
+    }
+
+    public func searchOnlineSubtitles() {
+        let q = onlineSubQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearchingOnlineSubs = true
+        Task {
+            onlineSubResults = await networkMedia.searchOnlineSubtitles(query: q)
+            isSearchingOnlineSubs = false
+        }
+    }
+
+    public func downloadAndAttachOnlineSubtitle(_ result: OnlineSubtitleResult) {
+        Task {
+            if let localURL = await networkMedia.downloadOnlineSubtitle(result) {
+                handleDroppedSubtitleURL(localURL)
+            } else {
+                onToast?("Could not download subtitle from OpenSubtitles")
+            }
+        }
+    }
+
+    public func refreshAudioOutputDevices() {
+        audioOutputDevices = AudioDeviceBridge.outputDevices()
+    }
+
+    public func selectAudioOutputDevice(uid: String?) {
+        selectedAudioDeviceUID = uid
+        controller.setAudioOutputDevice(uid: uid)
+        let label = audioOutputDevices.first(where: { $0.uid == uid })?.name ?? "System Default"
+        showOSD(label, icon: "hifispeaker.fill")
+    }
+
+    public func selectGlslShader(_ preset: GlslShaderPreset) {
+        shaderPreset = preset
+        if preset == .custom {
+            customShaderURL = FolderPickerBridge.pickShaderURL()
+            if customShaderURL == nil {
+                shaderPreset = .none
+                return
+            }
+        }
+        controller.setGlslShader(preset: shaderPreset, customURL: customShaderURL)
+        showOSD("Shader: \(shaderPreset.rawValue)", icon: "wand.and.stars")
+    }
+
+    public func setAspectCrop(_ mode: AspectCropMode) {
+        aspectCropMode = mode
+        controller.setAspectCrop(mode)
+        showOSD("Crop: \(mode.rawValue)", icon: "crop")
+    }
+
+    public func setDeinterlace(_ enabled: Bool) {
+        deinterlaceEnabled = enabled
+        controller.setDeinterlace(enabled)
+        showOSD(enabled ? "Deinterlace On" : "Deinterlace Off", icon: "line.3.horizontal")
+    }
+
+    public func setTempSpeedBoost(_ active: Bool) {
+        controller.setTemporarySpeedBoost(active)
+        if active {
+            showOSD("2× Hold", icon: "forward.fill")
+        }
+    }
+
+    public func resetZoomPan() {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            canvasZoom = 1.0
+            canvasPan = .zero
+        }
+        showOSD("100% Zoom", icon: "viewfinder")
+    }
+
+    public var filteredTranscriptCues: [SubtitleCue] {
+        let q = transcriptFilterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return controller.activeSubtitleCues }
+        return controller.activeSubtitleCues.filter { $0.text.lowercased().contains(q) }
+    }
+
+    public func showOSD(_ text: String, icon: String) {
+        osdText = text
+        osdIcon = icon
+        osdTask?.cancel()
+        osdTask = Task {
+            try? await Task.sleep(for: .milliseconds(1_150))
+            if !Task.isCancelled {
+                osdText = nil
+                osdIcon = nil
+            }
+        }
+    }
+
+    private func handleHorizontalTrackpadScroll(_ dx: CGFloat) {
+        guard !showQueueSidebar && !showTranscriptSidebar && activePopover == .none else { return }
+        horizontalScrollAccumulator += dx
+        if abs(horizontalScrollAccumulator) >= 18 {
+            let stepMs: Int64 = horizontalScrollAccumulator > 0 ? -2_000 : 2_000
+            horizontalScrollAccumulator = 0
+            controller.seek(byMs: stepMs)
+            showOSD(VideoFormatting.duration(controller.positionMs), icon: stepMs > 0 ? "goforward" : "gobackward")
+        }
+    }
+
+    private func handleVerticalVolumeScroll(_ dy: CGFloat) {
+        guard activePopover == .none else { return }
+        let delta = Float(dy) * 0.008
+        if abs(delta) > 0.005 {
+            setVolume(volume + delta)
+        }
     }
 
     public func cycleResizeMode() {
@@ -747,6 +956,9 @@ public final class PlayerViewModel {
                         }
                     }
 
+                    if self.showMediaInfoHUD && tick % 2 == 0 {
+                        self.mediaStats = await self.controller.inspectMediaStats()
+                    }
                     // Save playback progress every ~3 seconds
                     tick += 1
                     if tick % 6 == 0 {
