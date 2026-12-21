@@ -190,7 +190,7 @@ public final class LibraryViewModel {
             }
         }
 
-        return sortVideos(list)
+        return viewMode == .history ? list : sortVideos(list)
     }
 
     private func baseVisibleVideos() -> [VideoItem] {
@@ -204,6 +204,16 @@ public final class LibraryViewModel {
         switch viewMode {
         case .all, .duplicates:
             break
+        case .history:
+            list = list
+                .filter { video in
+                    progressMap[video.id] != nil || video.lastViewedAt != nil
+                }
+                .sorted { a, b in
+                    let aDate = max(progressMap[a.id]?.updatedAt ?? .distantPast, a.lastViewedAt ?? .distantPast)
+                    let bDate = max(progressMap[b.id]?.updatedAt ?? .distantPast, b.lastViewedAt ?? .distantPast)
+                    return aDate > bDate
+                }
         case .favorites:
             list = list.filter(\.isFavorite)
         case .folders:

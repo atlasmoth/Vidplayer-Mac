@@ -407,7 +407,7 @@ public struct LibraryShellView: View {
                         VStack(alignment: .leading, spacing: 20) {
                             Color.clear.frame(height: 1).id("library_top")
 
-                            if !vm.hasActiveSearch && vm.viewMode == .all && !vm.continueWatchingVideos.isEmpty {
+                            if !vm.hasActiveSearch && vm.viewMode == .history && !vm.continueWatchingVideos.isEmpty {
                                 continueWatchingSection(vm: vm)
                             }
 
@@ -431,15 +431,25 @@ public struct LibraryShellView: View {
                                     HStack {
                                         Spacer()
                                         ExpressiveEmptyCard(
-                                            systemImage: vm.hasActiveSearch ? "sparkle.magnifyingglass" : "film",
-                                            title: vm.hasActiveSearch ? "No matching scenes or titles" : "No videos here yet",
+                                            systemImage: vm.hasActiveSearch
+                                                ? "sparkle.magnifyingglass"
+                                                : (vm.viewMode == .history ? "clock.arrow.circlepath" : "film"),
+                                            title: vm.hasActiveSearch
+                                                ? "No matching scenes or titles"
+                                                : (vm.viewMode == .history ? "No watch history yet" : "No videos here yet"),
                                             message: vm.hasActiveSearch
                                                 ? "Try another phrase, drop a reference photo, or check AI Search indexing in AI Hub."
-                                                : "Add a folder or refresh your sources.",
-                                            primaryTitle: vm.hasActiveSearch ? "Clear Search" : "Add Folder",
+                                                : (vm.viewMode == .history
+                                                    ? "Videos you start or finish watching will appear here so you can jump right back in."
+                                                    : "Add a folder or refresh your sources."),
+                                            primaryTitle: vm.hasActiveSearch
+                                                ? "Clear Search"
+                                                : (vm.viewMode == .history ? "Browse All Videos" : "Add Folder"),
                                             onPrimary: {
                                                 if vm.hasActiveSearch {
                                                     vm.clearSearch(refocus: true)
+                                                } else if vm.viewMode == .history {
+                                                    vm.setViewMode(.all)
                                                 } else {
                                                     container.addFolder()
                                                 }
@@ -818,10 +828,10 @@ public struct LibraryShellView: View {
                 HStack(spacing: 14) {
                     ForEach(items) { video in
                         let progress = vm.progressMap[video.id]
-                        Button {
-                            container.openVideo(video, queue: items)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                container.openVideo(video, queue: items)
+                            } label: {
                                 ZStack(alignment: .bottomLeading) {
                                     VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
                                         .frame(width: 230, height: 130)
@@ -842,14 +852,39 @@ public struct LibraryShellView: View {
                                         .padding(6)
                                     }
                                 }
-                                Text(video.title)
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(VidplayerTheme.onSurface)
-                                    .lineLimit(1)
-                                    .frame(width: 230, alignment: .leading)
                             }
+                            .buttonStyle(.plain)
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    container.openVideo(video, queue: items)
+                                } label: {
+                                    Text(video.title)
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(VidplayerTheme.onSurface)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+
+                                Menu {
+                                    videoContextMenu(video: video, queue: items, vm: vm)
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                            }
+                            .frame(width: 230)
                         }
-                        .buttonStyle(.plain)
+                        .contextMenu {
+                            videoContextMenu(video: video, queue: items, vm: vm)
+                        }
                     }
                 }
             }
