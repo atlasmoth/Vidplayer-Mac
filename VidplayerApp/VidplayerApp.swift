@@ -25,12 +25,14 @@ final class VidplayerAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct VidplayerApp: App {
     @NSApplicationDelegateAdaptor(VidplayerAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var container = AppContainer()
 
     var body: some Scene {
-        WindowGroup("Vidplayer") {
+        Window("Vidplayer", id: "main") {
             VidplayerRootView(container: container)
                 .frame(minWidth: 980, minHeight: 640)
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onOpenURL { url in
                     container.handleExternalURLs([url])
                 }
@@ -46,6 +48,7 @@ struct VidplayerApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
+        .handlesExternalEvents(matching: ["*"])
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Add Video Folder…") {
@@ -195,10 +198,11 @@ struct VidplayerApp: App {
                 Divider()
             }
             Button("Show Vidplayer") {
+                openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
             }
             Button("Open Network Stream…") {
+                openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
                 container.showingNetworkSheet = true
             }
