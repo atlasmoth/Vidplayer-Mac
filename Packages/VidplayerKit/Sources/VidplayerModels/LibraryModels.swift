@@ -78,7 +78,7 @@ public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
         createdAt: Date = .now,
         modifiedAt: Date = .now,
         lastViewedAt: Date? = nil,
-        fileExtension: String = "mp4",
+        fileExtension: String? = nil,
         relativePath: String = "",
         isFavorite: Bool = false,
         videoWidth: Int = 0,
@@ -97,7 +97,8 @@ public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
         self.lastViewedAt = lastViewedAt
-        self.fileExtension = fileExtension
+        let inferredExt = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        self.fileExtension = (fileExtension?.isEmpty == false ? fileExtension!.lowercased() : (inferredExt.isEmpty ? "mp4" : inferredExt))
         self.relativePath = relativePath
         self.isFavorite = isFavorite
         self.videoWidth = videoWidth
@@ -156,6 +157,10 @@ public struct PlaybackProgress: Hashable, Codable, Sendable {
 
     public var shouldResume: Bool {
         positionMs >= 3_000 && (durationMs <= 0 || positionMs < durationMs - 8_000)
+    }
+
+    public var isWatched: Bool {
+        durationMs > 0 && progressFraction >= 0.90
     }
 }
 
@@ -265,5 +270,63 @@ public enum SortDirection: String, Codable, Sendable {
 
     public var toggled: SortDirection {
         self == .ascending ? .descending : .ascending
+    }
+}
+
+public enum LibraryQuickFilter: String, Codable, Sendable, CaseIterable, Identifiable {
+    case all = "All"
+    case unwatched = "Unwatched"
+    case watched = "Watched"
+    case uhd4K = "4K"
+    case hdr = "HDR"
+    case longVideos = "10m+"
+
+    public var id: String { rawValue }
+}
+
+public struct NetworkStreamEntry: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public var title: String
+    public var urlString: String
+    public var createdAt: Date
+
+    public init(id: String = UUID().uuidString, title: String, urlString: String, createdAt: Date = .now) {
+        self.id = id
+        self.title = title
+        self.urlString = urlString
+        self.createdAt = createdAt
+    }
+}
+
+public struct RemoteMediaServer: Identifiable, Hashable, Codable, Sendable {
+    public enum Kind: String, Codable, Sendable, CaseIterable, Identifiable {
+        case jellyfin = "Jellyfin"
+        case emby = "Emby"
+        case plex = "Plex"
+        case webdav = "WebDAV"
+        public var id: String { rawValue }
+    }
+
+    public let id: String
+    public var kind: Kind
+    public var name: String
+    public var baseURLString: String
+    public var apiToken: String
+    public var userId: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        kind: Kind,
+        name: String,
+        baseURLString: String,
+        apiToken: String,
+        userId: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.baseURLString = baseURLString
+        self.apiToken = apiToken
+        self.userId = userId
     }
 }

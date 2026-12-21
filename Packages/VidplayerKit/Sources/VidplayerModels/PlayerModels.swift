@@ -384,3 +384,91 @@ public struct AppPreferences: Hashable, Codable, Sendable {
         self.aiDubVoiceIdentifier = aiDubVoiceIdentifier
     }
 }
+
+public struct AudioOutputDevice: Identifiable, Hashable, Sendable {
+    public var id: String { uid }
+    public let deviceID: UInt32
+    public let uid: String
+    public let name: String
+    public let isDefault: Bool
+
+    public init(deviceID: UInt32, uid: String, name: String, isDefault: Bool) {
+        self.deviceID = deviceID
+        self.uid = uid
+        self.name = name
+        self.isDefault = isDefault
+    }
+}
+
+public enum GlslShaderPreset: String, Codable, Sendable, CaseIterable, Identifiable {
+    case none = "Off"
+    case crispSharpen = "Crisp CAS Sharpen"
+    case anime4kLite = "Anime4K Line Enhance"
+    case cinemaWarm = "Cinema Filmic Contrast"
+    case custom = "Custom .glsl"
+
+    public var id: String { rawValue }
+}
+
+public enum AspectCropMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case none = "Original"
+    case auto = "Auto-Crop Bars"
+    case widescreen21x9 = "21:9 CinemaScope"
+    case widescreen16x9 = "16:9 Fill"
+    case classic4x3 = "4:3"
+
+    public var id: String { rawValue }
+}
+
+public struct MediaStatsSnapshot: Hashable, Sendable {
+    public var backend: PlaybackBackendKind
+    public var videoCodec: String
+    public var resolution: String
+    public var fps: Double
+    public var bitrateKbps: Int
+    public var colorSpace: String
+    public var hwDecoder: String
+    public var droppedFrames: Int
+    public var audioCodec: String
+    public var audioChannels: Int
+
+    public init(
+        backend: PlaybackBackendKind = .avFoundation,
+        videoCodec: String = "Unknown",
+        resolution: String = "—",
+        fps: Double = 0,
+        bitrateKbps: Int = 0,
+        colorSpace: String = "SDR",
+        hwDecoder: String = "VideoToolbox",
+        droppedFrames: Int = 0,
+        audioCodec: String = "Unknown",
+        audioChannels: Int = 2
+    ) {
+        self.backend = backend
+        self.videoCodec = videoCodec
+        self.resolution = resolution
+        self.fps = fps
+        self.bitrateKbps = bitrateKbps
+        self.colorSpace = colorSpace
+        self.hwDecoder = hwDecoder
+        self.droppedFrames = droppedFrames
+        self.audioCodec = audioCodec
+        self.audioChannels = audioChannels
+    }
+}
+
+public struct OnlineSubtitleResult: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let fileName: String
+    public let language: String
+    public let downloadURLString: String
+    public let rating: Double
+
+    public init(id: String, fileName: String, language: String, downloadURLString: String, rating: Double = 0) {
+        self.id = id
+        self.fileName = fileName
+        self.language = language
+        self.downloadURLString = downloadURLString
+        self.rating = rating
+    }
+}
