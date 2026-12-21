@@ -1,0 +1,248 @@
+import Foundation
+
+public enum MediaSourceType: String, Codable, Sendable, CaseIterable {
+    case localFolder
+    case externalVolume
+    case smbMount
+    case vidsServer
+}
+
+public struct MediaSource: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public var name: String
+    public var urlString: String
+    public var bookmarkData: Data?
+    public var type: MediaSourceType
+    public var includeSubfolders: Bool
+    public var isAvailable: Bool
+    public var isLocked: Bool
+    public var videoCount: Int
+    public var lastSyncedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        urlString: String,
+        bookmarkData: Data? = nil,
+        type: MediaSourceType = .localFolder,
+        includeSubfolders: Bool = true,
+        isAvailable: Bool = true,
+        isLocked: Bool = false,
+        videoCount: Int = 0,
+        lastSyncedAt: Date = .now
+    ) {
+        self.id = id
+        self.name = name
+        self.urlString = urlString
+        self.bookmarkData = bookmarkData
+        self.type = type
+        self.includeSubfolders = includeSubfolders
+        self.isAvailable = isAvailable
+        self.isLocked = isLocked
+        self.videoCount = videoCount
+        self.lastSyncedAt = lastSyncedAt
+    }
+
+    public var url: URL? { URL(string: urlString) }
+}
+
+public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let sourceId: String
+    public var fileName: String
+    public var title: String
+    public var urlString: String
+    public var thumbnailPath: String?
+    public var sizeBytes: Int64
+    public var durationMs: Int64
+    public var createdAt: Date
+    public var modifiedAt: Date
+    public var lastViewedAt: Date?
+    public var fileExtension: String
+    public var relativePath: String
+    public var isFavorite: Bool
+
+    public init(
+        id: String,
+        sourceId: String,
+        fileName: String,
+        title: String,
+        urlString: String,
+        thumbnailPath: String? = nil,
+        sizeBytes: Int64 = 0,
+        durationMs: Int64 = 0,
+        createdAt: Date = .now,
+        modifiedAt: Date = .now,
+        lastViewedAt: Date? = nil,
+        fileExtension: String = "mp4",
+        relativePath: String = "",
+        isFavorite: Bool = false
+    ) {
+        self.id = id
+        self.sourceId = sourceId
+        self.fileName = fileName
+        self.title = title
+        self.urlString = urlString
+        self.thumbnailPath = thumbnailPath
+        self.sizeBytes = sizeBytes
+        self.durationMs = durationMs
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
+        self.lastViewedAt = lastViewedAt
+        self.fileExtension = fileExtension
+        self.relativePath = relativePath
+        self.isFavorite = isFavorite
+    }
+
+    public var url: URL? { URL(string: urlString) }
+
+    public var folderPath: String {
+        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let slash = trimmed.lastIndex(of: "/") else { return "" }
+        return String(trimmed[..<slash])
+    }
+
+    public var prefersMpvBackend: Bool {
+        Self.mpvPreferredExtensions.contains(fileExtension.lowercased())
+    }
+
+    public static let supportedVideoExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "ts", "m2ts", "wmv", "ogv", "mpg", "mpeg", "3gp",
+    ]
+
+    public static let mpvPreferredExtensions: Set<String> = [
+        "mkv", "webm", "avi", "flv", "ts", "m2ts", "wmv", "ogv", "mpg", "mpeg",
+    ]
+}
+
+public struct PlaybackProgress: Hashable, Codable, Sendable {
+    public let videoId: String
+    public var positionMs: Int64
+    public var durationMs: Int64
+    public var updatedAt: Date
+
+    public init(videoId: String, positionMs: Int64, durationMs: Int64, updatedAt: Date = .now) {
+        self.videoId = videoId
+        self.positionMs = positionMs
+        self.durationMs = durationMs
+        self.updatedAt = updatedAt
+    }
+
+    public var progressFraction: Double {
+        guard durationMs > 0 else { return 0 }
+        return min(max(Double(positionMs) / Double(durationMs), 0), 1)
+    }
+
+    public var shouldResume: Bool {
+        positionMs >= 3_000 && (durationMs <= 0 || positionMs < durationMs - 8_000)
+    }
+}
+
+public struct PlaylistItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public var name: String
+    public var videoIds: [String]
+    public var updatedAt: Date
+
+    public init(id: String = UUID().uuidString, name: String, videoIds: [String] = [], updatedAt: Date = .now) {
+        self.id = id
+        self.name = name
+        self.videoIds = videoIds
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct FolderEntry: Identifiable, Hashable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let name: String
+    public let videoCount: Int
+    public let previewThumbnailPath: String?
+
+    public init(path: String, name: String, videoCount: Int, previewThumbnailPath: String?) {
+        self.path = path
+        self.name = name
+        self.videoCount = videoCount
+        self.previewThumbnailPath = previewThumbnailPath
+    }
+}
+
+public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case all
+    case folders
+    case favorites
+    case playlists
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .all: "All Videos"
+        case .folders: "Folders"
+        case .favorites: "Favorites"
+        case .playlists: "Playlists"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .all: "film.stack"
+        case .folders: "folder"
+        case .favorites: "heart"
+        case .playlists: "text.badge.star"
+        }
+    }
+}
+
+public enum LibraryLayoutMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case grid
+    case list
+    case detailedList
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .grid: "Grid"
+        case .list: "List"
+        case .detailedList: "Detailed"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .grid: "square.grid.2x2"
+        case .list: "list.bullet"
+        case .detailedList: "rectangle.grid.1x2"
+        }
+    }
+}
+
+public enum SortField: String, Codable, Sendable, CaseIterable, Identifiable {
+    case createdAt
+    case title
+    case size
+    case duration
+    case lastViewed
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .createdAt: "Date Added"
+        case .title: "Title"
+        case .size: "File Size"
+        case .duration: "Duration"
+        case .lastViewed: "Last Viewed"
+        }
+    }
+}
+
+public enum SortDirection: String, Codable, Sendable {
+    case ascending
+    case descending
+
+    public var toggled: SortDirection {
+        self == .ascending ? .descending : .ascending
+    }
+}
