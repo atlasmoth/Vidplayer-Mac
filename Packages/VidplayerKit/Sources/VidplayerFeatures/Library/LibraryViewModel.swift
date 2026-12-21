@@ -14,37 +14,42 @@ public final class LibraryViewModel {
     private let indexCoordinator: VisualIndexCoordinator
     private let networkMedia: NetworkMediaService
 
-    public private(set) var sources: [MediaSource] = []
-    public private(set) var videos: [VideoItem] = []
-    public private(set) var progressMap: [String: PlaybackProgress] = [:]
-    public private(set) var playlists: [PlaylistItem] = []
+    public private(set) var sources: [MediaSource] = [] { didSet { rebuildDerivedListsIfNeeded() } }
+    public private(set) var videos: [VideoItem] = [] { didSet { rebuildDerivedListsIfNeeded() } }
+    public private(set) var progressMap: [String: PlaybackProgress] = [:] { didSet { rebuildDerivedListsIfNeeded() } }
+    public private(set) var playlists: [PlaylistItem] = [] { didSet { rebuildDerivedListsIfNeeded() } }
     public private(set) var smartCollections: [SmartCollection] = []
     public private(set) var searchHistory: [SearchHistoryEntry] = []
     public private(set) var networkStreams: [NetworkStreamEntry] = []
     public private(set) var remoteServers: [RemoteMediaServer] = []
     public private(set) var remoteServerVideos: [VideoItem] = []
     public private(set) var isLoadingRemoteServer = false
-    public private(set) var unlockedSourceIds: Set<String> = []
+    public private(set) var unlockedSourceIds: Set<String> = [] { didSet { rebuildDerivedListsIfNeeded() } }
 
-    public var activeSourceId: String?
-    public var viewMode: LibraryViewMode = .all
+    public var activeSourceId: String? { didSet { rebuildDerivedListsIfNeeded() } }
+    public var viewMode: LibraryViewMode = .all { didSet { rebuildDerivedListsIfNeeded() } }
     public var layoutMode: LibraryLayoutMode = .grid
-    public var quickFilter: LibraryQuickFilter = .all
-    public var sortField: SortField = .createdAt
-    public var sortDirection: SortDirection = .descending
-    public var selectedFolderPath: String?
-    public var selectedPlaylistId: String?
-    public var activeSmartCollection: SmartCollection?
+    public var quickFilter: LibraryQuickFilter = .all { didSet { rebuildDerivedListsIfNeeded() } }
+    public var sortField: SortField = .createdAt { didSet { rebuildDerivedListsIfNeeded() } }
+    public var sortDirection: SortDirection = .descending { didSet { rebuildDerivedListsIfNeeded() } }
+    public var selectedFolderPath: String? { didSet { rebuildDerivedListsIfNeeded() } }
+    public var selectedPlaylistId: String? { didSet { rebuildDerivedListsIfNeeded() } }
+    public var activeSmartCollection: SmartCollection? { didSet { rebuildDerivedListsIfNeeded() } }
     public var quickLookVideo: VideoItem?
     public var pendingTrashVideos: [VideoItem] = []
 
-    public var searchText: String = ""
+    public var searchText: String = "" { didSet { rebuildDerivedListsIfNeeded() } }
     public var searchFocusRequestID = UUID()
-    public private(set) var activeImageSearchPath: String?
+    public private(set) var activeImageSearchPath: String? { didSet { rebuildDerivedListsIfNeeded() } }
     public private(set) var activeImageSearchLabel: String?
-    public private(set) var activeSimilarVideo: VideoItem?
-    public private(set) var visualHitsByVideoId: [String: VisualSearchHit] = [:]
+    public private(set) var activeSimilarVideo: VideoItem? { didSet { rebuildDerivedListsIfNeeded() } }
+    public private(set) var visualHitsByVideoId: [String: VisualSearchHit] = [:] { didSet { rebuildDerivedListsIfNeeded() } }
     public private(set) var isVisualSearching = false
+
+    // Cached derived lists so scrolling/hovering never re-filters or re-sorts on the main thread
+    public private(set) var displayedVideos: [VideoItem] = []
+    public private(set) var continueWatchingVideos: [VideoItem] = []
+    public private(set) var folders: [FolderEntry] = []
 
     public private(set) var isSyncing = false
     public var inspectorVideo: VideoItem?
@@ -59,9 +64,13 @@ public final class LibraryViewModel {
     public var onToast: ((String) -> Void)?
     public var onSourcesChanged: (([MediaSource]) -> Void)?
 
-    private var textSearchTask: Task<Void, Never>?
-    private var historyRecordTask: Task<Void, Never>?
-    private var thumbnailWarmupTask: Task<Void, Never>?
+    @ObservationIgnored private var textSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var historyRecordTask: Task<Void, Never>?
+    @ObservationIgnored private var thumbnailWarmupTask: Task<Void, Never>?
+    @ObservationIgnored private var probeFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightProbeIds: Set<String> = []
+    @ObservationIgnored private var pendingProbes: [String: VideoMetadataProbe] = [:]
+    @ObservationIgnored private var suppressDerivedRebuild = false
 
     public init(
         repository: LibraryRepository,
@@ -77,11 +86,13 @@ public final class LibraryViewModel {
 
     public func bootstrap() async {
         let prefs = await preferences.loadPreferences()
-        activeSourceId = prefs.activeSourceId
-        viewMode = prefs.libraryViewMode
-        layoutMode = prefs.libraryLayoutMode
-        sortField = prefs.sortField
-        sortDirection = prefs.sortDirection
+        performBatchDerivedUpdate {
+            activeSourceId = prefs.activeSourceId
+            viewMode = prefs.libraryViewMode
+            layoutMode = prefs.libraryLayoutMode
+            sortField = prefs.sortField
+            sortDirection = prefs.sortDirection
+        }
         smartCollections = await preferences.loadSmartCollections()
         searchHistory = await preferences.loadSearchHistory()
         networkStreams = await networkMedia.loadStreams()
@@ -94,40 +105,58 @@ public final class LibraryViewModel {
     }
 
     public func reloadAll() async {
-        sources = await repository.db.fetchSources()
-        if let active = activeSourceId, !sources.contains(where: { $0.id == active }) {
-            activeSourceId = nil
+        let fetchedSources = await repository.db.fetchSources()
+        let fetchedVideos = await repository.db.fetchAllVideos()
+        let fetchedProgress = await repository.db.fetchProgressMap()
+        let fetchedPlaylists = await repository.db.fetchPlaylists()
+        performBatchDerivedUpdate {
+            sources = fetchedSources
+            if let active = activeSourceId, !fetchedSources.contains(where: { $0.id == active }) {
+                activeSourceId = nil
+            }
+            videos = fetchedVideos
+            progressMap = fetchedProgress
+            playlists = fetchedPlaylists
         }
-        videos = await repository.db.fetchAllVideos()
-        progressMap = await repository.db.fetchProgressMap()
-        playlists = await repository.db.fetchPlaylists()
         onSourcesChanged?(sources)
         scheduleThumbnailWarmup()
     }
 
     public func reloadProgressAndVideos() async {
-        videos = await repository.db.fetchAllVideos()
-        progressMap = await repository.db.fetchProgressMap()
+        let fetchedVideos = await repository.db.fetchAllVideos()
+        let fetchedProgress = await repository.db.fetchProgressMap()
+        performBatchDerivedUpdate {
+            videos = fetchedVideos
+            progressMap = fetchedProgress
+        }
     }
 
-    public var lockedSourceIds: Set<String> {
-        Set(sources.filter { $0.isLocked && !unlockedSourceIds.contains($0.id) }.map(\.id))
+    private func performBatchDerivedUpdate(_ body: () -> Void) {
+        let wasSuppressed = suppressDerivedRebuild
+        suppressDerivedRebuild = true
+        body()
+        suppressDerivedRebuild = wasSuppressed
+        if !wasSuppressed {
+            rebuildDerivedLists()
+        }
     }
 
-    public var hasActiveVisualFilter: Bool {
-        activeImageSearchPath != nil || activeSimilarVideo != nil || activeSmartCollection != nil
+    private func rebuildDerivedListsIfNeeded() {
+        guard !suppressDerivedRebuild else { return }
+        rebuildDerivedLists()
     }
 
-    public var hasActiveSearch: Bool {
-        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasActiveVisualFilter
-    }
-
-    public var continueWatchingVideos: [VideoItem] {
+    private func rebuildDerivedLists() {
         let locked = lockedSourceIds
-        return videos
+        let visibleBySource = videos.filter { video in
+            guard !locked.contains(video.sourceId) else { return false }
+            if let activeSourceId, video.sourceId != activeSourceId { return false }
+            return true
+        }
+
+        // Continue Watching (used on History tab)
+        continueWatchingVideos = visibleBySource
             .filter { video in
-                guard !locked.contains(video.sourceId) else { return false }
-                if let activeSourceId, video.sourceId != activeSourceId { return false }
                 if let progress = progressMap[video.id], progress.shouldResume { return true }
                 return video.lastViewedAt != nil
             }
@@ -138,29 +167,34 @@ public final class LibraryViewModel {
             }
             .prefix(16)
             .map { $0 }
+
+        // Folders overview (only computed when in folders mode at root)
+        if viewMode == .folders && selectedFolderPath == nil {
+            var grouped: [String: [VideoItem]] = [:]
+            for v in visibleBySource {
+                let folder = v.folderPath.isEmpty ? "Root" : v.folderPath
+                grouped[folder, default: []].append(v)
+            }
+            folders = grouped.map { path, items in
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                return FolderEntry(
+                    path: path,
+                    name: name.isEmpty ? "Root" : name,
+                    videoCount: items.count,
+                    previewThumbnailPath: items.compactMap(\.thumbnailPath).first
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        } else if !folders.isEmpty {
+            folders = []
+        }
+
+        // Displayed videos (filtered + sorted once per state mutation)
+        displayedVideos = computeDisplayedVideos(from: visibleBySource)
     }
 
-    public var folders: [FolderEntry] {
-        let base = baseVisibleVideos()
-        var grouped: [String: [VideoItem]] = [:]
-        for v in base {
-            let folder = v.folderPath.isEmpty ? "Root" : v.folderPath
-            grouped[folder, default: []].append(v)
-        }
-        return grouped.map { path, items in
-            let name = URL(fileURLWithPath: path).lastPathComponent
-            return FolderEntry(
-                path: path,
-                name: name.isEmpty ? "Root" : name,
-                videoCount: items.count,
-                previewThumbnailPath: items.compactMap(\.thumbnailPath).first
-            )
-        }
-        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
-
-    public var displayedVideos: [VideoItem] {
-        var list = baseVisibleVideos()
+    private func computeDisplayedVideos(from visibleBySource: [VideoItem]) -> [VideoItem] {
+        var list = applyViewModeAndQuickFilter(to: visibleBySource)
 
         if activeImageSearchPath != nil || activeSimilarVideo != nil || activeSmartCollection != nil {
             let hits = visualHitsByVideoId
@@ -193,13 +227,8 @@ public final class LibraryViewModel {
         return viewMode == .history ? list : sortVideos(list)
     }
 
-    private func baseVisibleVideos() -> [VideoItem] {
-        let locked = lockedSourceIds
-        var list = videos.filter { !locked.contains($0.sourceId) }
-
-        if let activeSourceId {
-            list = list.filter { $0.sourceId == activeSourceId }
-        }
+    private func applyViewModeAndQuickFilter(to visibleBySource: [VideoItem]) -> [VideoItem] {
+        var list = visibleBySource
 
         switch viewMode {
         case .all, .duplicates:
@@ -247,6 +276,18 @@ public final class LibraryViewModel {
         return list
     }
 
+    public var lockedSourceIds: Set<String> {
+        Set(sources.filter { $0.isLocked && !unlockedSourceIds.contains($0.id) }.map(\.id))
+    }
+
+    public var hasActiveVisualFilter: Bool {
+        activeImageSearchPath != nil || activeSimilarVideo != nil || activeSmartCollection != nil
+    }
+
+    public var hasActiveSearch: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasActiveVisualFilter
+    }
+
     private func sortVideos(_ list: [VideoItem]) -> [VideoItem] {
         let asc = sortDirection == .ascending
         return list.sorted { a, b in
@@ -272,9 +313,11 @@ public final class LibraryViewModel {
     // MARK: - Navigation & Preferences
 
     public func selectSource(_ sourceId: String?) {
-        activeSourceId = sourceId
-        selectedFolderPath = nil
-        activeSmartCollection = nil
+        performBatchDerivedUpdate {
+            activeSourceId = sourceId
+            selectedFolderPath = nil
+            activeSmartCollection = nil
+        }
         Task {
             _ = await preferences.updatePreferences { $0.activeSourceId = sourceId }
         }
@@ -286,10 +329,12 @@ public final class LibraryViewModel {
     }
 
     public func setViewMode(_ mode: LibraryViewMode) {
-        viewMode = mode
-        activeSmartCollection = nil
-        if mode != .folders { selectedFolderPath = nil }
-        if mode != .playlists { selectedPlaylistId = nil }
+        performBatchDerivedUpdate {
+            viewMode = mode
+            activeSmartCollection = nil
+            if mode != .folders { selectedFolderPath = nil }
+            if mode != .playlists { selectedPlaylistId = nil }
+        }
         Task {
             _ = await preferences.updatePreferences { $0.libraryViewMode = mode }
         }
@@ -303,11 +348,13 @@ public final class LibraryViewModel {
     }
 
     public func setSortField(_ field: SortField) {
-        if sortField == field {
-            sortDirection = sortDirection.toggled
-        } else {
-            sortField = field
-            sortDirection = field == .title ? .ascending : .descending
+        performBatchDerivedUpdate {
+            if sortField == field {
+                sortDirection = sortDirection.toggled
+            } else {
+                sortField = field
+                sortDirection = field == .title ? .ascending : .descending
+            }
         }
         let f = sortField
         let d = sortDirection
@@ -409,18 +456,22 @@ public final class LibraryViewModel {
     // MARK: - Search (Text, Image, Similar Video, Smart Collections & History)
 
     public func updateSearchText(_ value: String) {
-        searchText = value
-        activeImageSearchPath = nil
-        activeImageSearchLabel = nil
-        activeSimilarVideo = nil
-        activeSmartCollection = nil
-
         textSearchTask?.cancel()
         historyRecordTask?.cancel()
 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        performBatchDerivedUpdate {
+            searchText = value
+            activeImageSearchPath = nil
+            activeImageSearchLabel = nil
+            activeSimilarVideo = nil
+            activeSmartCollection = nil
+            if trimmed.count < 2 {
+                visualHitsByVideoId = [:]
+            }
+        }
+
         guard trimmed.count >= 2 else {
-            visualHitsByVideoId = [:]
             isVisualSearching = false
             return
         }
@@ -454,12 +505,14 @@ public final class LibraryViewModel {
     public func clearSearch(refocus: Bool = true) {
         textSearchTask?.cancel()
         historyRecordTask?.cancel()
-        searchText = ""
-        activeImageSearchPath = nil
-        activeImageSearchLabel = nil
-        activeSimilarVideo = nil
-        activeSmartCollection = nil
-        visualHitsByVideoId = [:]
+        performBatchDerivedUpdate {
+            searchText = ""
+            activeImageSearchPath = nil
+            activeImageSearchLabel = nil
+            activeSimilarVideo = nil
+            activeSmartCollection = nil
+            visualHitsByVideoId = [:]
+        }
         isVisualSearching = false
         if refocus {
             searchFocusRequestID = UUID()
@@ -832,34 +885,89 @@ public final class LibraryViewModel {
 
     public func ensureThumbnailIfNeeded(for video: VideoItem) {
         guard video.thumbnailPath == nil || video.durationMs == 0 || video.videoWidth == 0 else { return }
-        Task {
+        guard inFlightProbeIds.insert(video.id).inserted else { return }
+        Task { [weak self, repository] in
             let probe = await repository.ensureThumbnail(for: video)
-            applyProbe(probe, to: video.id)
+            self?.enqueueProbe(probe, for: video.id)
         }
     }
 
-    private func applyProbe(_ probe: VideoMetadataProbe, to videoId: String) {
-        guard let idx = videos.firstIndex(where: { $0.id == videoId }) else { return }
-        if let thumb = probe.thumbnailPath { videos[idx].thumbnailPath = thumb }
-        if let dur = probe.durationMs, dur > 0 { videos[idx].durationMs = dur }
-        if let w = probe.width, w > 0 { videos[idx].videoWidth = w }
-        if let h = probe.height, h > 0 { videos[idx].videoHeight = h }
-        if let c = probe.codec { videos[idx].videoCodec = c }
-        if let hdr = probe.isHDR { videos[idx].isHDR = hdr }
+    private func enqueueProbe(_ probe: VideoMetadataProbe, for videoId: String) {
+        inFlightProbeIds.remove(videoId)
+        guard probe.thumbnailPath != nil || (probe.durationMs ?? 0) > 0 || (probe.width ?? 0) > 0 || probe.codec != nil else {
+            return
+        }
+        pendingProbes[videoId] = probe
+        if pendingProbes.count >= 16 {
+            flushPendingProbes()
+        } else if probeFlushTask == nil {
+            probeFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(240))
+                self?.flushPendingProbes()
+            }
+        }
+    }
+
+    private func flushPendingProbes() {
+        probeFlushTask?.cancel()
+        probeFlushTask = nil
+        guard !pendingProbes.isEmpty else { return }
+        let batch = pendingProbes
+        pendingProbes.removeAll(keepingCapacity: true)
+
+        var updated = videos
+        var changed = false
+        for idx in updated.indices {
+            let id = updated[idx].id
+            guard let probe = batch[id] else { continue }
+            var item = updated[idx]
+            if let thumb = probe.thumbnailPath, item.thumbnailPath != thumb {
+                item.thumbnailPath = thumb
+                changed = true
+            }
+            if let dur = probe.durationMs, dur > 0, item.durationMs != dur {
+                item.durationMs = dur
+                changed = true
+            }
+            if let w = probe.width, w > 0, item.videoWidth != w {
+                item.videoWidth = w
+                changed = true
+            }
+            if let h = probe.height, h > 0, item.videoHeight != h {
+                item.videoHeight = h
+                changed = true
+            }
+            if let c = probe.codec, item.videoCodec != c {
+                item.videoCodec = c
+                changed = true
+            }
+            if let hdr = probe.isHDR, item.isHDR != hdr {
+                item.isHDR = hdr
+                changed = true
+            }
+            updated[idx] = item
+        }
+        if changed {
+            videos = updated
+        }
     }
 
     private func scheduleThumbnailWarmup() {
         thumbnailWarmupTask?.cancel()
-        let missing = videos.filter { $0.thumbnailPath == nil || $0.durationMs == 0 || $0.videoWidth == 0 }
+        let missing = videos.filter {
+            ($0.thumbnailPath == nil || $0.durationMs == 0 || $0.videoWidth == 0)
+                && !inFlightProbeIds.contains($0.id)
+        }
         guard !missing.isEmpty else { return }
 
-        thumbnailWarmupTask = Task {
+        thumbnailWarmupTask = Task { [weak self, repository] in
             await withTaskGroup(of: (String, VideoMetadataProbe).self) { group in
-                let maxConcurrent = 4
+                let maxConcurrent = 3
                 var iterator = missing.makeIterator()
                 for _ in 0 ..< maxConcurrent {
                     if let next = iterator.next() {
-                        group.addTask { [repository] in
+                        self?.inFlightProbeIds.insert(next.id)
+                        group.addTask {
                             let res = await repository.ensureThumbnail(for: next)
                             return (next.id, res)
                         }
@@ -867,15 +975,17 @@ public final class LibraryViewModel {
                 }
                 while let (videoId, probe) = await group.next() {
                     if Task.isCancelled { break }
-                    applyProbe(probe, to: videoId)
+                    self?.enqueueProbe(probe, for: videoId)
                     if let next = iterator.next() {
-                        group.addTask { [repository] in
+                        self?.inFlightProbeIds.insert(next.id)
+                        group.addTask {
                             let res = await repository.ensureThumbnail(for: next)
                             return (next.id, res)
                         }
                     }
                 }
             }
+            self?.flushPendingProbes()
         }
     }
 }
