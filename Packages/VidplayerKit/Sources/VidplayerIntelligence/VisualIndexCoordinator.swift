@@ -11,6 +11,7 @@ import VidplayerPlatform
 public final class VisualIndexCoordinator {
     public let engine: ClipstralEngine
     public let vectorStore: VectorIndexActor
+    public let duplicateFinder: DuplicateFinderService
     private let repository: LibraryRepository
     private let preferences: PreferencesStore
 
@@ -30,6 +31,7 @@ public final class VisualIndexCoordinator {
     ) {
         self.engine = engine
         self.vectorStore = vectorStore
+        self.duplicateFinder = DuplicateFinderService(vectorStore: vectorStore)
         self.repository = repository
         self.preferences = preferences
         Task { await refreshState() }
@@ -382,15 +384,11 @@ public final class VisualIndexCoordinator {
         await vectorStore.extractVisualSceneChapters(videoId: videoId, durationMs: durationMs)
     }
 
-    public func findPerceptualDuplicates(videos: [VideoItem]) async -> [DuplicateGroup] {
-        let byId = Dictionary(uniqueKeysWithValues: videos.map { ($0.id, $0) })
-        let groups = await vectorStore.findPerceptualDuplicates(validVideoIds: Set(byId.keys), minSimilarity: 0.96)
-        return groups.compactMap { ids, sim in
-            let items = ids.compactMap { byId[$0] }.sorted { $0.sizeBytes > $1.sizeBytes }
-            guard items.count >= 2 else { return nil }
-            let exact = Set(items.map(\.sizeBytes)).count == 1
-            return DuplicateGroup(videos: items, similarity: sim, isExactByteMatch: exact)
-        }
+    public func findPerceptualDuplicates(
+        videos: [VideoItem],
+        onProgress: @escaping @Sendable (DuplicateScanProgress) -> Void = { _ in }
+    ) async -> [DuplicateGroup] {
+        await duplicateFinder.scan(videos: videos, onProgress: onProgress)
     }
 
     private func waitForResources(title: String) async {
