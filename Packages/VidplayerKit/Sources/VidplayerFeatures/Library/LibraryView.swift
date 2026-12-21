@@ -59,11 +59,38 @@ public struct VidplayerRootView: View {
         )) {
             SmartAIHubSheetView(container: container)
         }
+        .sheet(isPresented: Binding(
+            get: { container.showingNetworkSheet },
+            set: { container.showingNetworkSheet = $0 }
+        )) {
+            NetworkStreamSheetView(container: container)
+        }
         .sheet(item: Binding(
             get: { container.libraryVM.inspectorVideo },
             set: { container.libraryVM.inspectorVideo = $0 }
         )) { video in
             VideoInspectorSheet(video: video, container: container)
+        }
+        .sheet(item: Binding(
+            get: { container.libraryVM.quickLookVideo },
+            set: { container.libraryVM.quickLookVideo = $0 }
+        )) { video in
+            QuickLookPreviewSheet(video: video, container: container)
+        }
+        .confirmationDialog(
+            "Move \(container.libraryVM.pendingTrashVideos.count) video\(container.libraryVM.pendingTrashVideos.count == 1 ? "" : "s") to Trash?",
+            isPresented: Binding(
+                get: { !container.libraryVM.pendingTrashVideos.isEmpty },
+                set: { if !$0 { container.libraryVM.pendingTrashVideos = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Move to Trash", role: .destructive) {
+                container.libraryVM.confirmTrashPendingVideos()
+            }
+            Button("Cancel", role: .cancel) {
+                container.libraryVM.pendingTrashVideos = []
+            }
         }
         .task {
             WindowBridge.shared.configureMainWindowAppearance()
@@ -73,6 +100,7 @@ public struct VidplayerRootView: View {
 }
 
 public struct LibraryShellView: View {
+    @Environment(\.openWindow) private var openWindow
     public let container: AppContainer
 
     @FocusState private var isSearchFocused: Bool
@@ -349,6 +377,10 @@ public struct LibraryShellView: View {
             topBar(vm: vm)
             Divider().overlay(VidplayerTheme.hairline)
 
+            if !vm.videos.isEmpty {
+                quickFilterBar(vm: vm)
+            }
+
             if vm.hasActiveVisualFilter {
                 activeVisualFilterBanner(vm: vm)
             }
@@ -596,6 +628,14 @@ public struct LibraryShellView: View {
             .help("Refresh library")
 
             Button {
+                container.showingNetworkSheet = true
+            } label: {
+                Image(systemName: "globe")
+            }
+            .buttonStyle(.bordered)
+            .help("Open Network Stream or Media Server (⌘U)")
+
+            Button {
                 container.showingSourcesSheet = true
             } label: {
                 Image(systemName: "folder.badge.gearshape")
@@ -616,6 +656,30 @@ public struct LibraryShellView: View {
         .padding(.top, 30)
         .padding(.bottom, 12)
         .background(VidplayerTheme.surfaceLow)
+    }
+
+    private func quickFilterBar(vm: LibraryViewModel) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(LibraryQuickFilter.allCases) { filter in
+                    let active = vm.quickFilter == filter
+                    Button {
+                        vm.quickFilter = filter
+                    } label: {
+                        Text(filter.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active ? .black : VidplayerTheme.onSurfaceVariant)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(active ? VidplayerTheme.accentPeach : VidplayerTheme.surface))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+        }
+        .background(VidplayerTheme.surfaceLow.opacity(0.6))
     }
 
     private func activeVisualFilterBanner(vm: LibraryViewModel) -> some View {
@@ -936,6 +1000,13 @@ public struct LibraryShellView: View {
             .controlSize(.small)
             .disabled(vm.selectedVideoIds.isEmpty)
 
+            Button("Trash", role: .destructive) {
+                vm.pendingTrashVideos = vm.videos.filter { vm.selectedVideoIds.contains($0.id) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(vm.selectedVideoIds.isEmpty)
+
             Button("Done") { vm.toggleSelectionMode() }
                 .buttonStyle(.borderedProminent)
                 .tint(VidplayerTheme.accentPeach)
@@ -1014,6 +1085,12 @@ public struct LibraryShellView: View {
         Button("Play from Beginning") {
             container.openVideo(video, queue: queue, startPositionMs: 0)
         }
+        Button("Open in New Window") {
+            openWindow(id: "standalone-player", value: video.urlString)
+        }
+        Button("Quick Look Preview") {
+            vm.quickLookVideo = video
+        }
         Divider()
         Button("Find Similar Videos") {
             Task { await vm.searchSimilarToVideo(video) }
@@ -1037,6 +1114,10 @@ public struct LibraryShellView: View {
             if let url = video.url {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
+        }
+        Divider()
+        Button("Move to Trash", role: .destructive) {
+            vm.pendingTrashVideos = [video]
         }
     }
 }
@@ -1072,10 +1153,19 @@ private struct VideoGridCard: View {
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
                     .overlay(alignment: .topLeading) {
-                        if let hit {
-                            VisualMatchPill(hit: hit)
-                                .padding(8)
+                        HStack(spacing: 4) {
+                            if let hit {
+                                VisualMatchPill(hit: hit)
+                            } else if progress?.isWatched == true {
+                                Label("Watched", systemImage: "checkmark.circle.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(.black.opacity(0.76)))
+                            }
                         }
+                        .padding(8)
                     }
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: 4) {
@@ -1382,6 +1472,114 @@ private struct VideoInspectorSheet: View {
                 .foregroundStyle(VidplayerTheme.onSurface)
                 .textSelection(.enabled)
                 .lineLimit(2)
+        }
+    }
+}
+
+private struct QuickLookPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let video: VideoItem
+    let container: AppContainer
+    @State private var previewPlayer = AVPlayer()
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(video.title)
+                    .font(.headline)
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                    .lineLimit(1)
+                Spacer()
+                Button("Open in Player") {
+                    dismiss()
+                    container.openVideo(video, queue: container.libraryVM.displayedVideos)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VidplayerTheme.accentPeach)
+                .foregroundStyle(.black)
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            AVPlayerSurfaceView(player: previewPlayer, resizeMode: .fit)
+                .frame(height: 360)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .background(Color.black)
+        }
+        .padding(16)
+        .frame(width: 680, height: 430)
+        .background(VidplayerTheme.canvas)
+        .onAppear {
+            if let url = video.url {
+                previewPlayer.replaceCurrentItem(with: AVPlayerItem(url: url))
+                previewPlayer.play()
+            }
+        }
+        .onDisappear {
+            previewPlayer.pause()
+            previewPlayer.replaceCurrentItem(with: nil)
+        }
+    }
+}
+
+public struct StandalonePlayerWindowView: View {
+    public let urlString: String
+    @State private var controller = AdaptivePlaybackController()
+
+    public init(urlString: String) {
+        self.urlString = urlString
+    }
+
+    public var body: some View {
+        let title = URL(string: urlString)?.deletingPathExtension().lastPathComponent ?? "Vidplayer Window"
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            AdaptiveVideoSurface(controller: controller, resizeMode: .fit)
+                .onTapGesture { controller.togglePlayPause() }
+
+            HStack(spacing: 14) {
+                Button { controller.seek(byMs: -5_000) } label: {
+                    Image(systemName: "gobackward.5").foregroundStyle(.white)
+                }.buttonStyle(.plain)
+                ExpressivePlayButton(isPlaying: controller.isPlaying) {
+                    controller.togglePlayPause()
+                }
+                Button { controller.seek(byMs: 5_000) } label: {
+                    Image(systemName: "goforward.5").foregroundStyle(.white)
+                }.buttonStyle(.plain)
+                Text(VideoFormatting.duration(controller.positionMs))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Capsule().fill(Color.black.opacity(0.75)))
+            .padding(.bottom, 16)
+        }
+        .navigationTitle(title)
+        .frame(minWidth: 560, minHeight: 340)
+        .task {
+            if let url = URL(string: urlString) {
+                let item = VideoItem(
+                    id: "win_\(urlString.hashValue)",
+                    sourceId: "window",
+                    fileName: url.lastPathComponent,
+                    title: title,
+                    urlString: urlString,
+                    fileExtension: url.pathExtension.lowercased()
+                )
+                await controller.open(
+                    video: item,
+                    startMs: 0,
+                    rate: 1.0,
+                    volume: 1.0,
+                    muted: false,
+                    restoredTrackSelection: nil
+                )
+            }
+        }
+        .onDisappear {
+            controller.shutdown()
         }
     }
 }

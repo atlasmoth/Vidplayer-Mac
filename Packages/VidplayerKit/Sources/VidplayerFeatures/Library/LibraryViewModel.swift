@@ -12,6 +12,7 @@ public final class LibraryViewModel {
     private let repository: LibraryRepository
     private let preferences: PreferencesStore
     private let indexCoordinator: VisualIndexCoordinator
+    private let networkMedia: NetworkMediaService
 
     public private(set) var sources: [MediaSource] = []
     public private(set) var videos: [VideoItem] = []
@@ -19,16 +20,23 @@ public final class LibraryViewModel {
     public private(set) var playlists: [PlaylistItem] = []
     public private(set) var smartCollections: [SmartCollection] = []
     public private(set) var searchHistory: [SearchHistoryEntry] = []
+    public private(set) var networkStreams: [NetworkStreamEntry] = []
+    public private(set) var remoteServers: [RemoteMediaServer] = []
+    public private(set) var remoteServerVideos: [VideoItem] = []
+    public private(set) var isLoadingRemoteServer = false
     public private(set) var unlockedSourceIds: Set<String> = []
 
     public var activeSourceId: String?
     public var viewMode: LibraryViewMode = .all
     public var layoutMode: LibraryLayoutMode = .grid
+    public var quickFilter: LibraryQuickFilter = .all
     public var sortField: SortField = .createdAt
     public var sortDirection: SortDirection = .descending
     public var selectedFolderPath: String?
     public var selectedPlaylistId: String?
     public var activeSmartCollection: SmartCollection?
+    public var quickLookVideo: VideoItem?
+    public var pendingTrashVideos: [VideoItem] = []
 
     public var searchText: String = ""
     public var searchFocusRequestID = UUID()
@@ -55,11 +63,13 @@ public final class LibraryViewModel {
     public init(
         repository: LibraryRepository,
         preferences: PreferencesStore,
-        indexCoordinator: VisualIndexCoordinator
+        indexCoordinator: VisualIndexCoordinator,
+        networkMedia: NetworkMediaService
     ) {
         self.repository = repository
         self.preferences = preferences
         self.indexCoordinator = indexCoordinator
+        self.networkMedia = networkMedia
     }
 
     public func bootstrap() async {
@@ -71,6 +81,8 @@ public final class LibraryViewModel {
         sortDirection = prefs.sortDirection
         smartCollections = await preferences.loadSmartCollections()
         searchHistory = await preferences.loadSearchHistory()
+        networkStreams = await networkMedia.loadStreams()
+        remoteServers = await networkMedia.loadServers()
 
         await reloadAll()
         if !sources.isEmpty {
@@ -203,6 +215,21 @@ public final class LibraryViewModel {
                     .sorted { (order[$0.id] ?? Int.max) < (order[$1.id] ?? Int.max) }
                 return list
             }
+        }
+
+        switch quickFilter {
+        case .all:
+            break
+        case .unwatched:
+            list = list.filter { !(progressMap[$0.id]?.isWatched ?? false) }
+        case .watched:
+            list = list.filter { progressMap[$0.id]?.isWatched ?? false }
+        case .uhd4K:
+            list = list.filter { max($0.videoWidth, $0.videoHeight) >= 3800 }
+        case .hdr:
+            list = list.filter(\.isHDR)
+        case .longVideos:
+            list = list.filter { $0.durationMs >= 10 * 60 * 1_000 }
         }
         return list
     }
@@ -668,6 +695,65 @@ public final class LibraryViewModel {
             isSelectionMode = false
             selectedVideoIds.removeAll()
         }
+    }
+
+    public func confirmTrashPendingVideos() {
+        let targets = pendingTrashVideos
+        pendingTrashVideos = []
+        guard !targets.isEmpty else { return }
+        Task {
+            var trashedCount = 0
+            for v in targets {
+                if let url = v.url, url.isFileURL, FileTrashBridge.moveToTrash(url: url) {
+                    trashedCount += 1
+                }
+            }
+            if trashedCount > 0 {
+                await syncAllSources(silent: true)
+                let validIds = Set(videos.map(\.id))
+                await indexCoordinator.vectorStore.pruneDeleted(validVideoIds: validIds)
+                await indexCoordinator.refreshState()
+                isSelectionMode = false
+                selectedVideoIds.removeAll()
+                onToast?("Moved \(trashedCount) video\(trashedCount == 1 ? "" : "s") to Trash")
+            } else {
+                onToast?("Could not move selected file(s) to Trash")
+            }
+        }
+    }
+
+    public func recordNetworkStream(title: String, urlString: String) async {
+        networkStreams = await networkMedia.saveStream(title: title, urlString: urlString)
+    }
+
+    public func deleteNetworkStream(_ entry: NetworkStreamEntry) {
+        Task {
+            networkStreams = await networkMedia.deleteStream(id: entry.id)
+        }
+    }
+
+    public func addRemoteServer(_ server: RemoteMediaServer) {
+        Task {
+            remoteServers = await networkMedia.addServer(server)
+            await loadRemoteServerVideos(server)
+        }
+    }
+
+    public func deleteRemoteServer(_ server: RemoteMediaServer) {
+        Task {
+            remoteServers = await networkMedia.deleteServer(id: server.id)
+        }
+    }
+
+    public func loadRemoteServerVideos(_ server: RemoteMediaServer) async {
+        isLoadingRemoteServer = true
+        do {
+            remoteServerVideos = try await networkMedia.fetchVideos(from: server)
+            onToast?("Loaded \(remoteServerVideos.count) items from \(server.name)")
+        } catch {
+            onToast?("Server error: \(error.localizedDescription)")
+        }
+        isLoadingRemoteServer = false
     }
 
     public func ensureThumbnailIfNeeded(for video: VideoItem) {

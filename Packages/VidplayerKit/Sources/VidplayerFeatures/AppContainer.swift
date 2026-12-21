@@ -18,6 +18,7 @@ public final class AppContainer {
     public let indexCoordinator: VisualIndexCoordinator
     public let speechService: OfflineSpeechService
     public let lanService: LanContinuityService
+    public let networkMedia: NetworkMediaService
     public let hoverPreview: HoverPreviewController
     public let playbackController: AdaptivePlaybackController
 
@@ -27,6 +28,7 @@ public final class AppContainer {
     public var isPlayerPresented = false
     public var showingSourcesSheet = false
     public var showingAIHubSheet = false
+    public var showingNetworkSheet = false
     public var statusToast: String?
 
     private let directoryWatcher = DirectoryWatcher()
@@ -48,13 +50,15 @@ public final class AppContainer {
         )
         self.speechService = OfflineSpeechService(coordinator: indexCoordinator)
         self.lanService = LanContinuityService()
+        self.networkMedia = NetworkMediaService()
         self.hoverPreview = HoverPreviewController()
         self.playbackController = AdaptivePlaybackController()
 
         self.libraryVM = LibraryViewModel(
             repository: repository,
             preferences: preferences,
-            indexCoordinator: indexCoordinator
+            indexCoordinator: indexCoordinator,
+            networkMedia: networkMedia
         )
         self.playerVM = PlayerViewModel(
             controller: playbackController,
@@ -62,7 +66,8 @@ public final class AppContainer {
             preferences: preferences,
             indexCoordinator: indexCoordinator,
             speechService: speechService,
-            lanService: lanService
+            lanService: lanService,
+            networkMedia: networkMedia
         )
 
         wireCallbacks()
@@ -162,22 +167,48 @@ public final class AppContainer {
         }
         let ext = first.pathExtension.lowercased()
         if VideoItem.supportedVideoExtensions.contains(ext) {
-            let adHoc = VideoItem(
-                id: "external_\(first.path.hashValue)",
-                sourceId: "external",
-                fileName: first.lastPathComponent,
-                title: VideoFormatting.title(from: first.lastPathComponent),
-                urlString: first.absoluteString,
-                fileExtension: ext,
-                relativePath: first.lastPathComponent
-            )
-            openVideo(adHoc, queue: [adHoc])
+            let siblings = SiblingQueueResolver.siblingVideos(around: first)
+            let target = siblings.first(where: { $0.url?.standardizedFileURL == first.standardizedFileURL })
+                ?? VideoItem(
+                    id: "external_\(first.standardizedFileURL.path.hashValue)",
+                    sourceId: "external",
+                    fileName: first.lastPathComponent,
+                    title: VideoFormatting.title(from: first.lastPathComponent),
+                    urlString: first.absoluteString,
+                    fileExtension: ext,
+                    relativePath: first.lastPathComponent
+                )
+            openVideo(target, queue: siblings.isEmpty ? [target] : siblings)
         } else if ["png", "jpg", "jpeg", "heic", "webp", "tiff", "bmp"].contains(ext) {
             if isPlayerPresented { closePlayer() }
             Task {
                 await libraryVM.searchByImageURL(first)
             }
         }
+    }
+
+    public func openNetworkStream(urlString: String, title: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme != nil else {
+            showToast("Enter a valid stream URL (http/https/rtsp/m3u8)")
+            return
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cleanTitle.isEmpty ? (url.lastPathComponent.isEmpty ? trimmed : url.lastPathComponent) : cleanTitle
+        let item = VideoItem(
+            id: "stream_\(trimmed.hashValue)",
+            sourceId: "network",
+            fileName: resolvedTitle,
+            title: resolvedTitle,
+            urlString: trimmed,
+            fileExtension: url.pathExtension.isEmpty ? "m3u8" : url.pathExtension.lowercased(),
+            relativePath: url.host ?? "Stream"
+        )
+        Task {
+            await libraryVM.recordNetworkStream(title: resolvedTitle, urlString: trimmed)
+        }
+        showingNetworkSheet = false
+        openVideo(item, queue: [item], startPositionMs: 0)
     }
 
     public func showToast(_ message: String) {
