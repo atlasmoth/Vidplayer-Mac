@@ -30,10 +30,10 @@ public actor VectorIndexActor {
     private let matrixURL: URL
     private var records: [VectorRecord] = []
     private var matrix: [Float] = []
-    private var uniqueVideoIds: Set<String> = []
+    private var offsetsByVideoId: [String: [Int]] = [:]
     private var isDirty = false
     private var pendingWritesSinceFlush = 0
-    private static let autoFlushBatchCount = 12
+    private static let autoFlushBatchCount = 16
 
     public init(appSupportSubfolder: String = "Vidplayer", directory: URL? = nil) {
         let dir: URL
@@ -62,28 +62,34 @@ public actor VectorIndexActor {
             if !loadedFloats.contains(where: { !$0.isFinite }) {
                 self.records = decoded
                 self.matrix = loadedFloats
-                self.uniqueVideoIds = Set(decoded.map(\.videoId))
+                var index: [String: [Int]] = [:]
+                for rec in decoded {
+                    index[rec.videoId, default: []].append(rec.offset)
+                }
+                self.offsetsByVideoId = index
             }
         }
     }
 
     public func stats() -> VectorIndexStats {
-        VectorIndexStats(indexedVideos: uniqueVideoIds.count, totalEmbeddings: records.count)
+        VectorIndexStats(indexedVideos: offsetsByVideoId.count, totalEmbeddings: records.count)
     }
 
     public func titleVector(for videoId: String) -> [Float]? {
-        guard let rec = records.first(where: { $0.videoId == videoId && $0.kind == .titleMetadata }) else {
-            return nil
+        guard let offsets = offsetsByVideoId[videoId] else { return nil }
+        for off in offsets where off < records.count && records[off].kind == .titleMetadata {
+            let start = off * Self.dimension
+            let end = start + Self.dimension
+            if start >= 0 && end <= matrix.count {
+                return Array(matrix[start ..< end])
+            }
         }
-        let start = rec.offset * Self.dimension
-        let end = start + Self.dimension
-        guard start >= 0, end <= matrix.count else { return nil }
-        return Array(matrix[start ..< end])
+        return nil
     }
 
     public func passLevelByVideoId() -> [String: UInt8] {
         var out: [String: UInt8] = [:]
-        out.reserveCapacity(uniqueVideoIds.count)
+        out.reserveCapacity(offsetsByVideoId.count)
         for rec in records {
             out[rec.videoId] = max(out[rec.videoId] ?? 0, rec.passLevel)
         }
@@ -101,57 +107,25 @@ public actor VectorIndexActor {
         let validEntries = entries.filter { Self.isValidVector($0.vector) }
         guard !validEntries.isEmpty else { return }
 
-        // O(k) fast append path when this video has no existing rows to replace
-        if !uniqueVideoIds.contains(videoId) {
-            records.reserveCapacity(records.count + validEntries.count)
-            matrix.reserveCapacity(matrix.count + validEntries.count * Self.dimension)
-            for item in validEntries {
-                let newOffset = records.count
-                matrix.append(contentsOf: Self.l2Normalize(item.vector))
-                records.append(
-                    VectorRecord(
-                        videoId: videoId,
-                        sourceId: sourceId,
-                        timestampMs: item.timestampMs,
-                        passLevel: passLevel,
-                        kind: item.kind,
-                        offset: newOffset
-                    )
-                )
+        // O(k) swap-remove of only this video's stale rows (no full-matrix O(N) copy!)
+        if let existingOffsets = offsetsByVideoId[videoId], !existingOffsets.isEmpty {
+            let toRemove = existingOffsets.filter { off in
+                off < records.count && !(preserveSpokenQuotes && records[off].kind == .spokenQuote)
             }
-            uniqueVideoIds.insert(videoId)
-            markDirtyAndMaybeFlush(immediate: flushImmediately)
-            return
+            if !toRemove.isEmpty {
+                removeRowsSwapLast(offsets: toRemove)
+            }
         }
 
-        var keptRecords: [VectorRecord] = []
-        var keptMatrix: [Float] = []
-        keptRecords.reserveCapacity(records.count + validEntries.count)
-        keptMatrix.reserveCapacity((records.count + validEntries.count) * Self.dimension)
-
-        for rec in records {
-            let isTarget = rec.videoId == videoId
-            let shouldDrop = isTarget && !(preserveSpokenQuotes && rec.kind == .spokenQuote)
-            if shouldDrop { continue }
-            let newOffset = keptRecords.count
-            let start = rec.offset * Self.dimension
-            keptMatrix.append(contentsOf: matrix[start ..< (start + Self.dimension)])
-            keptRecords.append(
-                VectorRecord(
-                    videoId: rec.videoId,
-                    sourceId: rec.sourceId,
-                    timestampMs: rec.timestampMs,
-                    passLevel: rec.passLevel,
-                    kind: rec.kind,
-                    offset: newOffset
-                )
-            )
-        }
-
+        // O(k) contiguous append
+        records.reserveCapacity(records.count + validEntries.count)
+        matrix.reserveCapacity(matrix.count + validEntries.count * Self.dimension)
+        var vidOffsets = offsetsByVideoId[videoId] ?? []
+        vidOffsets.reserveCapacity(vidOffsets.count + validEntries.count)
         for item in validEntries {
-            let newOffset = keptRecords.count
-            keptMatrix.append(contentsOf: Self.l2Normalize(item.vector))
-            keptRecords.append(
+            let newOffset = records.count
+            matrix.append(contentsOf: Self.l2Normalize(item.vector))
+            records.append(
                 VectorRecord(
                     videoId: videoId,
                     sourceId: sourceId,
@@ -161,12 +135,51 @@ public actor VectorIndexActor {
                     offset: newOffset
                 )
             )
+            vidOffsets.append(newOffset)
         }
-
-        records = keptRecords
-        matrix = keptMatrix
-        uniqueVideoIds.insert(videoId)
+        offsetsByVideoId[videoId] = vidOffsets
         markDirtyAndMaybeFlush(immediate: flushImmediately)
+    }
+
+    private func removeRowsSwapLast(offsets: [Int]) {
+        let sortedDesc = offsets.sorted(by: >)
+        for idx in sortedDesc {
+            guard idx >= 0 && idx < records.count else { continue }
+            let removedVideoId = records[idx].videoId
+            let lastIdx = records.count - 1
+            if idx != lastIdx {
+                let moved = records[lastIdx]
+                records[idx] = VectorRecord(
+                    videoId: moved.videoId,
+                    sourceId: moved.sourceId,
+                    timestampMs: moved.timestampMs,
+                    passLevel: moved.passLevel,
+                    kind: moved.kind,
+                    offset: idx
+                )
+                let dstStart = idx * Self.dimension
+                let srcStart = lastIdx * Self.dimension
+                for d in 0 ..< Self.dimension {
+                    matrix[dstStart + d] = matrix[srcStart + d]
+                }
+                if var movedOffsets = offsetsByVideoId[moved.videoId] {
+                    if let pos = movedOffsets.firstIndex(of: lastIdx) {
+                        movedOffsets[pos] = idx
+                    }
+                    offsetsByVideoId[moved.videoId] = movedOffsets
+                }
+            }
+            records.removeLast()
+            matrix.removeLast(Self.dimension)
+            if var remOffsets = offsetsByVideoId[removedVideoId] {
+                remOffsets.removeAll { $0 == idx }
+                if remOffsets.isEmpty {
+                    offsetsByVideoId.removeValue(forKey: removedVideoId)
+                } else {
+                    offsetsByVideoId[removedVideoId] = remOffsets
+                }
+            }
+        }
     }
 
     public func flush() {
@@ -192,33 +205,19 @@ public actor VectorIndexActor {
         let valid = entries.filter { Self.isValidVector($0.vector) }
         guard !valid.isEmpty else { return }
 
-        var keptRecords: [VectorRecord] = []
-        var keptMatrix: [Float] = []
-        keptRecords.reserveCapacity(records.count + valid.count)
-        keptMatrix.reserveCapacity((records.count + valid.count) * Self.dimension)
-
-        for rec in records {
-            if rec.videoId == videoId && rec.kind == .spokenQuote { continue }
-            let newOffset = keptRecords.count
-            let start = rec.offset * Self.dimension
-            keptMatrix.append(contentsOf: matrix[start ..< (start + Self.dimension)])
-            keptRecords.append(
-                VectorRecord(
-                    videoId: rec.videoId,
-                    sourceId: rec.sourceId,
-                    timestampMs: rec.timestampMs,
-                    passLevel: rec.passLevel,
-                    kind: rec.kind,
-                    offset: newOffset
-                )
-            )
+        if let existing = offsetsByVideoId[videoId] {
+            let staleQuotes = existing.filter { $0 < records.count && records[$0].kind == .spokenQuote }
+            if !staleQuotes.isEmpty {
+                removeRowsSwapLast(offsets: staleQuotes)
+            }
         }
 
-        let existingPass = records.first(where: { $0.videoId == videoId })?.passLevel ?? Self.passFast
+        let existingPass = offsetsByVideoId[videoId]?.first.flatMap { $0 < records.count ? records[$0].passLevel : nil } ?? Self.passFast
+        var vidOffsets = offsetsByVideoId[videoId] ?? []
         for item in valid {
-            let newOffset = keptRecords.count
-            keptMatrix.append(contentsOf: Self.l2Normalize(item.vector))
-            keptRecords.append(
+            let newOffset = records.count
+            matrix.append(contentsOf: Self.l2Normalize(item.vector))
+            records.append(
                 VectorRecord(
                     videoId: videoId,
                     sourceId: sourceId,
@@ -228,36 +227,24 @@ public actor VectorIndexActor {
                     offset: newOffset
                 )
             )
+            vidOffsets.append(newOffset)
         }
-
-        records = keptRecords
-        matrix = keptMatrix
-        uniqueVideoIds.insert(videoId)
+        offsetsByVideoId[videoId] = vidOffsets
+        isDirty = false
+        pendingWritesSinceFlush = 0
         persist()
     }
 
     public func pruneDeleted(validVideoIds: Set<String>) {
-        guard records.contains(where: { !validVideoIds.contains($0.videoId) }) else { return }
-        var keptRecords: [VectorRecord] = []
-        var keptMatrix: [Float] = []
-        for rec in records where validVideoIds.contains(rec.videoId) {
-            let newOffset = keptRecords.count
-            let start = rec.offset * Self.dimension
-            keptMatrix.append(contentsOf: matrix[start ..< (start + Self.dimension)])
-            keptRecords.append(
-                VectorRecord(
-                    videoId: rec.videoId,
-                    sourceId: rec.sourceId,
-                    timestampMs: rec.timestampMs,
-                    passLevel: rec.passLevel,
-                    kind: rec.kind,
-                    offset: newOffset
-                )
-            )
+        let staleVideoIds = offsetsByVideoId.keys.filter { !validVideoIds.contains($0) }
+        guard !staleVideoIds.isEmpty else { return }
+        var toRemove: [Int] = []
+        for vid in staleVideoIds {
+            if let offs = offsetsByVideoId[vid] {
+                toRemove.append(contentsOf: offs)
+            }
         }
-        records = keptRecords
-        matrix = keptMatrix
-        uniqueVideoIds = Set(keptRecords.map(\.videoId))
+        removeRowsSwapLast(offsets: toRemove)
         isDirty = false
         pendingWritesSinceFlush = 0
         persist()
@@ -266,7 +253,7 @@ public actor VectorIndexActor {
     public func clear() {
         records = []
         matrix = []
-        uniqueVideoIds = []
+        offsetsByVideoId = [:]
         isDirty = false
         pendingWritesSinceFlush = 0
         try? FileManager.default.removeItem(at: metaURL)

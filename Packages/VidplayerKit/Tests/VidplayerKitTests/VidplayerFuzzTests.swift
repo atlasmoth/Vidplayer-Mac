@@ -331,4 +331,65 @@ struct VidplayerFuzzTests {
         #expect(withANE.count == 14)
         #expect(withANE.contains("ane-fp16/vision.aimodel/main.mlirb"))
     }
+
+    @Test("VectorIndexActor O(1) swap-remove Stage 1 -> Stage 2 upgrades and disk reload preserve exact vectors")
+    func vectorIndexSwapRemoveInvariant() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vidplayer_vec_swap_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = VectorIndexActor(directory: dir)
+        func basis(_ idx: Int) -> [Float] {
+            var v = [Float](repeating: 0, count: VectorIndexActor.dimension)
+            v[idx % VectorIndexActor.dimension] = 1.0
+            return v
+        }
+
+        // Stage 1: insert 30 videos with title + thumbnail
+        for i in 0 ..< 30 {
+            await store.upsert(
+                videoId: "v\(i)",
+                sourceId: "s1",
+                passLevel: VectorIndexActor.passFast,
+                entries: [(-1, .titleMetadata, basis(i)), (0, .thumbnail, basis(i + 100))],
+                flushImmediately: false
+            )
+        }
+        await store.flush()
+        #expect(await store.stats().indexedVideos == 30)
+        #expect(await store.stats().totalEmbeddings == 60)
+
+        // Stage 2: upgrade every even video in random order while reusing cached title vector
+        for i in stride(from: 0, to: 30, by: 2).reversed() {
+            let cachedTitle = await store.titleVector(for: "v\(i)")
+            #expect(cachedTitle != nil)
+            await store.upsert(
+                videoId: "v\(i)",
+                sourceId: "s1",
+                passLevel: VectorIndexActor.passDeep,
+                entries: [
+                    (-1, .titleMetadata, cachedTitle!),
+                    (1_000, .deepSceneFrame, basis(i + 200)),
+                    (5_000, .deepSceneFrame, basis(i + 300)),
+                ],
+                flushImmediately: false
+            )
+        }
+        await store.pruneDeleted(validVideoIds: Set((0 ..< 25).map { "v\($0)" }))
+        await store.flush()
+
+        // Reload fresh instance from disk and verify exact retrieval for upgraded and non-upgraded videos
+        let reloaded = VectorIndexActor(directory: dir)
+        #expect(await reloaded.stats().indexedVideos == 25)
+        let hitUpgraded = await reloaded.search(queryVector: basis(4 + 300), activeSourceId: nil, lockedSourceIds: [])
+        #expect(hitUpgraded.first?.videoId == "v4")
+        #expect(hitUpgraded.first?.matchedTimestampMs == 5_000)
+
+        let hitUntouched = await reloaded.search(queryVector: basis(7 + 100), activeSourceId: nil, lockedSourceIds: [])
+        #expect(hitUntouched.first?.videoId == "v7")
+
+        let hitPruned = await reloaded.search(queryVector: basis(28 + 300), activeSourceId: nil, lockedSourceIds: [])
+        #expect(!hitPruned.contains(where: { $0.videoId == "v28" }))
+    }
 }
