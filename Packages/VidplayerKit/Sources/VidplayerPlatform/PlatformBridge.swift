@@ -30,6 +30,15 @@ public enum FolderPickerBridge {
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
+        return inspectFolderURL(url, bookmarkData: bookmark)
+    }
+
+    public static func inspectFolderURL(_ url: URL, bookmarkData: Data? = nil) -> PickedFolder {
+        let bm = bookmarkData ?? (try? url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ))
         let values = try? url.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsLocalKey])
         let sourceType: MediaSourceType = if values?.volumeIsLocal == false {
             .smbMount
@@ -38,7 +47,7 @@ public enum FolderPickerBridge {
         } else {
             .localFolder
         }
-        return PickedFolder(url: url, bookmarkData: bookmark, sourceType: sourceType)
+        return PickedFolder(url: url, bookmarkData: bm, sourceType: sourceType)
     }
 
     public static func pickImageURL() -> URL? {
@@ -211,5 +220,58 @@ public final class DirectoryWatcher: @unchecked Sendable {
 
     deinit {
         stop()
+    }
+}
+
+@MainActor
+public final class WindowBridge {
+    public static let shared = WindowBridge()
+    private var cursorIsHidden = false
+
+    private init() {}
+
+    public var isNativeFullScreen: Bool {
+        activeWindow?.styleMask.contains(.fullScreen) ?? false
+    }
+
+    public func toggleNativeFullScreen() {
+        activeWindow?.toggleFullScreen(nil)
+    }
+
+    public func exitNativeFullScreenIfNeeded() {
+        if isNativeFullScreen {
+            activeWindow?.toggleFullScreen(nil)
+        }
+    }
+
+    public func setAlwaysOnTop(_ enabled: Bool) {
+        guard let window = activeWindow else { return }
+        window.level = enabled ? .floating : .normal
+        if enabled {
+            window.collectionBehavior.insert(.canJoinAllSpaces)
+        } else {
+            window.collectionBehavior.remove(.canJoinAllSpaces)
+        }
+    }
+
+    public func setCursorHidden(_ hidden: Bool) {
+        if hidden && !cursorIsHidden {
+            NSCursor.hide()
+            cursorIsHidden = true
+        } else if !hidden && cursorIsHidden {
+            NSCursor.unhide()
+            cursorIsHidden = false
+        }
+    }
+
+    public func configureMainWindowAppearance() {
+        guard let window = activeWindow else { return }
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(red: 0.047, green: 0.047, blue: 0.063, alpha: 1.0)
+        window.isMovableByWindowBackground = false
+    }
+
+    private var activeWindow: NSWindow? {
+        NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible })
     }
 }
