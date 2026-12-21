@@ -186,6 +186,41 @@ public struct SearchHistoryEntry: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+public enum PhononModelStatus: String, Sendable {
+    case notDownloaded
+    case downloading
+    case compiling
+    case ready
+    case failed
+}
+
+public struct PhononModelState: Hashable, Sendable {
+    public var status: PhononModelStatus
+    public var downloadedBytes: Int64
+    public var totalBytes: Int64
+    public var voices: [String]
+    public var errorMessage: String?
+
+    public init(
+        status: PhononModelStatus = .notDownloaded,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64 = 95_743_095,
+        voices: [String] = [],
+        errorMessage: String? = nil
+    ) {
+        self.status = status
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.voices = voices
+        self.errorMessage = errorMessage
+    }
+
+    public var progress: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(max(Double(downloadedBytes) / Double(totalBytes), 0), 1)
+    }
+}
+
 public struct SubtitleGenerationProgress: Hashable, Sendable {
     public var isGenerating: Bool
     public var fraction: Double
