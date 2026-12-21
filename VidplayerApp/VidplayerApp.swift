@@ -66,11 +66,21 @@ struct VidplayerApp: App {
             }
 
             CommandMenu("Library") {
-                Button("Focus Search") {
-                    if container.isPlayerPresented { container.closePlayer() }
-                    container.libraryVM.searchFocusRequestID = UUID()
+                Button("Focus Search / Scene Search") {
+                    if container.isPlayerPresented {
+                        container.playerVM.activePopover = .inVideoSearch
+                    } else {
+                        container.libraryVM.searchFocusRequestID = UUID()
+                    }
                 }
                 .keyboardShortcut("f", modifiers: [.command])
+
+                Button("Select All Videos") {
+                    if !container.isPlayerPresented {
+                        container.libraryVM.selectAllDisplayed()
+                    }
+                }
+                .keyboardShortcut("a", modifiers: [.command])
 
                 Button("Refresh Sources") {
                     Task { await container.libraryVM.syncAllSources() }
@@ -82,12 +92,12 @@ struct VidplayerApp: App {
                 Button("Sources, Vault & Duplicates…") {
                     container.showingSourcesSheet = true
                 }
-                .keyboardShortcut(",", modifiers: [.command, .shift])
+                .keyboardShortcut("s", modifiers: [.command, .shift])
 
                 Button("Mistral Clipstral AI Hub…") {
                     container.showingAIHubSheet = true
                 }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .keyboardShortcut("k", modifiers: [.command, .shift])
             }
 
             CommandMenu("Playback") {
@@ -113,18 +123,34 @@ struct VidplayerApp: App {
 
                 Divider()
 
+                Button("Float on Top (Mini-Player)") {
+                    container.playerVM.toggleAlwaysOnTop()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!container.isPlayerPresented)
+
+                Button("Toggle Native Fullscreen") {
+                    container.playerVM.toggleNativeFullScreen()
+                }
+                .keyboardShortcut("f", modifiers: [.control, .command])
+                .disabled(!container.isPlayerPresented)
+
                 Button("Toggle Queue Sidebar") {
                     container.playerVM.toggleQueueSidebar()
                 }
                 .keyboardShortcut("q", modifiers: [.command, .option])
                 .disabled(!container.isPlayerPresented)
 
-                Button("Toggle Theater / Fullscreen") {
+                Button("Toggle Theater / Edge-to-Edge") {
                     container.playerVM.toggleDisplayMode()
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(!container.isPlayerPresented)
             }
+        }
+
+        Settings {
+            VidplayerSettingsView(container: container)
         }
     }
 }
