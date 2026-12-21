@@ -30,6 +30,10 @@ public actor VectorIndexActor {
     private let matrixURL: URL
     private var records: [VectorRecord] = []
     private var matrix: [Float] = []
+    private var uniqueVideoIds: Set<String> = []
+    private var isDirty = false
+    private var pendingWritesSinceFlush = 0
+    private static let autoFlushBatchCount = 12
 
     public init(appSupportSubfolder: String = "Vidplayer", directory: URL? = nil) {
         let dir: URL
@@ -58,17 +62,28 @@ public actor VectorIndexActor {
             if !loadedFloats.contains(where: { !$0.isFinite }) {
                 self.records = decoded
                 self.matrix = loadedFloats
+                self.uniqueVideoIds = Set(decoded.map(\.videoId))
             }
         }
     }
 
     public func stats() -> VectorIndexStats {
-        let uniqueVideos = Set(records.map(\.videoId))
-        return VectorIndexStats(indexedVideos: uniqueVideos.count, totalEmbeddings: records.count)
+        VectorIndexStats(indexedVideos: uniqueVideoIds.count, totalEmbeddings: records.count)
+    }
+
+    public func titleVector(for videoId: String) -> [Float]? {
+        guard let rec = records.first(where: { $0.videoId == videoId && $0.kind == .titleMetadata }) else {
+            return nil
+        }
+        let start = rec.offset * Self.dimension
+        let end = start + Self.dimension
+        guard start >= 0, end <= matrix.count else { return nil }
+        return Array(matrix[start ..< end])
     }
 
     public func passLevelByVideoId() -> [String: UInt8] {
         var out: [String: UInt8] = [:]
+        out.reserveCapacity(uniqueVideoIds.count)
         for rec in records {
             out[rec.videoId] = max(out[rec.videoId] ?? 0, rec.passLevel)
         }
@@ -80,10 +95,34 @@ public actor VectorIndexActor {
         sourceId: String,
         passLevel: UInt8,
         entries: [(timestampMs: Int64, kind: VectorKind, vector: [Float])],
-        preserveSpokenQuotes: Bool = true
+        preserveSpokenQuotes: Bool = true,
+        flushImmediately: Bool = true
     ) {
         let validEntries = entries.filter { Self.isValidVector($0.vector) }
         guard !validEntries.isEmpty else { return }
+
+        // O(k) fast append path when this video has no existing rows to replace
+        if !uniqueVideoIds.contains(videoId) {
+            records.reserveCapacity(records.count + validEntries.count)
+            matrix.reserveCapacity(matrix.count + validEntries.count * Self.dimension)
+            for item in validEntries {
+                let newOffset = records.count
+                matrix.append(contentsOf: Self.l2Normalize(item.vector))
+                records.append(
+                    VectorRecord(
+                        videoId: videoId,
+                        sourceId: sourceId,
+                        timestampMs: item.timestampMs,
+                        passLevel: passLevel,
+                        kind: item.kind,
+                        offset: newOffset
+                    )
+                )
+            }
+            uniqueVideoIds.insert(videoId)
+            markDirtyAndMaybeFlush(immediate: flushImmediately)
+            return
+        }
 
         var keptRecords: [VectorRecord] = []
         var keptMatrix: [Float] = []
@@ -126,7 +165,23 @@ public actor VectorIndexActor {
 
         records = keptRecords
         matrix = keptMatrix
+        uniqueVideoIds.insert(videoId)
+        markDirtyAndMaybeFlush(immediate: flushImmediately)
+    }
+
+    public func flush() {
+        guard isDirty else { return }
         persist()
+        isDirty = false
+        pendingWritesSinceFlush = 0
+    }
+
+    private func markDirtyAndMaybeFlush(immediate: Bool) {
+        isDirty = true
+        pendingWritesSinceFlush += 1
+        if immediate || pendingWritesSinceFlush >= Self.autoFlushBatchCount {
+            flush()
+        }
     }
 
     public func appendSpokenQuotes(
@@ -177,6 +232,7 @@ public actor VectorIndexActor {
 
         records = keptRecords
         matrix = keptMatrix
+        uniqueVideoIds.insert(videoId)
         persist()
     }
 
@@ -201,12 +257,18 @@ public actor VectorIndexActor {
         }
         records = keptRecords
         matrix = keptMatrix
+        uniqueVideoIds = Set(keptRecords.map(\.videoId))
+        isDirty = false
+        pendingWritesSinceFlush = 0
         persist()
     }
 
     public func clear() {
         records = []
         matrix = []
+        uniqueVideoIds = []
+        isDirty = false
+        pendingWritesSinceFlush = 0
         try? FileManager.default.removeItem(at: metaURL)
         try? FileManager.default.removeItem(at: matrixURL)
     }
