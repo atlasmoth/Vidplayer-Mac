@@ -100,11 +100,23 @@ public actor LibraryDatabaseActor {
         return newlyAdded
     }
 
-    public func updateThumbnailAndDuration(videoId: String, thumbnailPath: String?, durationMs: Int64?) {
+    public func updateVideoMetadata(
+        videoId: String,
+        thumbnailPath: String?,
+        durationMs: Int64?,
+        width: Int?,
+        height: Int?,
+        codec: String?,
+        isHDR: Bool?
+    ) {
         let pred = #Predicate<SDVideoItem> { $0.id == videoId }
         guard let item = try? modelContext.fetch(FetchDescriptor(predicate: pred)).first else { return }
         if let thumbnailPath { item.thumbnailPath = thumbnailPath }
         if let durationMs, durationMs > 0 { item.durationMs = durationMs }
+        if let width, width > 0 { item.videoWidth = width }
+        if let height, height > 0 { item.videoHeight = height }
+        if let codec { item.videoCodec = codec }
+        if let isHDR { item.isHDR = isHDR }
         try? modelContext.save()
     }
 
@@ -198,6 +210,15 @@ public actor LibraryDatabaseActor {
     }
 }
 
+public struct VideoMetadataProbe: Sendable {
+    public let thumbnailPath: String?
+    public let durationMs: Int64?
+    public let width: Int?
+    public let height: Int?
+    public let codec: String?
+    public let isHDR: Bool?
+}
+
 public actor ThumbnailService {
     private let cacheDir: URL
     private var inFlight: Set<String> = []
@@ -210,31 +231,68 @@ public actor ThumbnailService {
         self.cacheDir = dir
     }
 
-    public func ensureThumbnail(for video: VideoItem) async -> (thumbnailPath: String?, durationMs: Int64?) {
+    public func clearCache() {
+        try? FileManager.default.removeItem(at: cacheDir)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    }
+
+    public func ensureThumbnail(for video: VideoItem) async -> VideoMetadataProbe {
         let outURL = cacheDir.appendingPathComponent("\(video.id.replacingOccurrences(of: "/", with: "_")).jpg")
-        if FileManager.default.fileExists(atPath: outURL.path) {
-            return (outURL.path, video.durationMs > 0 ? video.durationMs : nil)
+        let thumbExists = FileManager.default.fileExists(atPath: outURL.path)
+        if thumbExists && video.durationMs > 0 && video.videoWidth > 0 {
+            return VideoMetadataProbe(
+                thumbnailPath: outURL.path,
+                durationMs: video.durationMs,
+                width: video.videoWidth,
+                height: video.videoHeight,
+                codec: video.videoCodec,
+                isHDR: video.isHDR
+            )
         }
-        guard !inFlight.contains(video.id) else { return (nil, nil) }
+        guard !inFlight.contains(video.id) else {
+            return VideoMetadataProbe(thumbnailPath: nil, durationMs: nil, width: nil, height: nil, codec: nil, isHDR: nil)
+        }
         inFlight.insert(video.id)
         defer { inFlight.remove(video.id) }
 
-        guard let videoURL = video.url else { return (nil, nil) }
+        guard let videoURL = video.url else {
+            return VideoMetadataProbe(thumbnailPath: nil, durationMs: nil, width: nil, height: nil, codec: nil, isHDR: nil)
+        }
         var durationMs: Int64?
+        var width: Int?
+        var height: Int?
+        var codec: String?
+        var isHDR: Bool?
         var cgImage: CGImage?
 
         let asset = AVURLAsset(url: videoURL)
         if let dur = try? await asset.load(.duration), dur.isNumeric && dur.seconds.isFinite && dur.seconds > 0 {
-            let ms = Int64(dur.seconds * 1_000)
-            durationMs = ms
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 640, height: 360)
-            let seekTime = CMTime(seconds: min(max(dur.seconds * 0.14, 0.5), max(dur.seconds - 0.5, 0.2)), preferredTimescale: 600)
-            cgImage = try? await generator.image(at: seekTime).image
+            durationMs = Int64(dur.seconds * 1_000)
+            if !thumbExists {
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 640, height: 360)
+                let seekTime = CMTime(seconds: min(max(dur.seconds * 0.14, 0.5), max(dur.seconds - 0.5, 0.2)), preferredTimescale: 600)
+                cgImage = try? await generator.image(at: seekTime).image
+            }
         }
 
-        if cgImage == nil {
+        if let tracks = try? await asset.loadTracks(withMediaType: .video), let track = tracks.first {
+            if let natural = try? await track.load(.naturalSize),
+               let transform = try? await track.load(.preferredTransform)
+            {
+                let transformed = natural.applying(transform)
+                width = Int(abs(transformed.width).rounded())
+                height = Int(abs(transformed.height).rounded())
+            }
+            isHDR = track.hasMediaCharacteristic(.containsHDRVideo)
+            if let descs = try? await track.load(.formatDescriptions), let first = descs.first {
+                let sub = CMFormatDescriptionGetMediaSubType(first)
+                codec = Self.codecName(from: sub)
+            }
+        }
+
+        if !thumbExists && cgImage == nil {
             let req = QLThumbnailGenerator.Request(
                 fileAt: videoURL,
                 size: CGSize(width: 640, height: 360),
@@ -244,17 +302,35 @@ public actor ThumbnailService {
             cgImage = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req).cgImage
         }
 
-        guard let finalImage = cgImage else {
-            return (nil, durationMs)
-        }
-        if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+        var finalThumbPath: String? = thumbExists ? outURL.path : nil
+        if let finalImage = cgImage,
+           let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+        {
             let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.82]
             CGImageDestinationAddImage(dest, finalImage, props as CFDictionary)
             if CGImageDestinationFinalize(dest) {
-                return (outURL.path, durationMs)
+                finalThumbPath = outURL.path
             }
         }
-        return (nil, durationMs)
+        return VideoMetadataProbe(
+            thumbnailPath: finalThumbPath,
+            durationMs: durationMs,
+            width: width,
+            height: height,
+            codec: codec,
+            isHDR: isHDR
+        )
+    }
+
+    private static func codecName(from fourCC: FourCharCode) -> String? {
+        switch fourCC {
+        case kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha: "HEVC"
+        case kCMVideoCodecType_H264: "H.264"
+        case kCMVideoCodecType_AV1: "AV1"
+        case kCMVideoCodecType_VP9: "VP9"
+        case kCMVideoCodecType_AppleProRes422, kCMVideoCodecType_AppleProRes4444, kCMVideoCodecType_AppleProRes422HQ: "ProRes"
+        default: nil
+        }
     }
 }
 
@@ -327,10 +403,18 @@ public final class LibraryRepository: @unchecked Sendable {
         return totalAdded
     }
 
-    public func ensureThumbnail(for video: VideoItem) async -> (String?, Int64?) {
+    public func ensureThumbnail(for video: VideoItem) async -> VideoMetadataProbe {
         let result = await thumbnails.ensureThumbnail(for: video)
-        if result.0 != nil || result.1 != nil {
-            await db.updateThumbnailAndDuration(videoId: video.id, thumbnailPath: result.0, durationMs: result.1)
+        if result.thumbnailPath != nil || result.durationMs != nil || result.width != nil {
+            await db.updateVideoMetadata(
+                videoId: video.id,
+                thumbnailPath: result.thumbnailPath,
+                durationMs: result.durationMs,
+                width: result.width,
+                height: result.height,
+                codec: result.codec,
+                isHDR: result.isHDR
+            )
         }
         return result
     }

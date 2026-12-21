@@ -61,6 +61,10 @@ public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
     public var fileExtension: String
     public var relativePath: String
     public var isFavorite: Bool
+    public var videoWidth: Int
+    public var videoHeight: Int
+    public var videoCodec: String?
+    public var isHDR: Bool
 
     public init(
         id: String,
@@ -76,7 +80,11 @@ public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
         lastViewedAt: Date? = nil,
         fileExtension: String = "mp4",
         relativePath: String = "",
-        isFavorite: Bool = false
+        isFavorite: Bool = false,
+        videoWidth: Int = 0,
+        videoHeight: Int = 0,
+        videoCodec: String? = nil,
+        isHDR: Bool = false
     ) {
         self.id = id
         self.sourceId = sourceId
@@ -92,6 +100,19 @@ public struct VideoItem: Identifiable, Hashable, Codable, Sendable {
         self.fileExtension = fileExtension
         self.relativePath = relativePath
         self.isFavorite = isFavorite
+        self.videoWidth = videoWidth
+        self.videoHeight = videoHeight
+        self.videoCodec = videoCodec
+        self.isHDR = isHDR
+    }
+
+    public var resolutionBadge: String? {
+        let longEdge = max(videoWidth, videoHeight)
+        if longEdge >= 3800 { return "4K" }
+        if longEdge >= 2500 { return "1440p" }
+        if longEdge >= 1880 { return "1080p" }
+        if longEdge >= 1200 { return "720p" }
+        return nil
     }
 
     public var url: URL? { URL(string: urlString) }

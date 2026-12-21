@@ -60,6 +60,10 @@ public final class SDVideoItem {
     public var fileExtension: String
     public var relativePath: String
     public var isFavorite: Bool
+    public var videoWidth: Int = 0
+    public var videoHeight: Int = 0
+    public var videoCodec: String?
+    public var isHDR: Bool = false
 
     public init(from model: VideoItem) {
         self.id = model.id
@@ -76,6 +80,10 @@ public final class SDVideoItem {
         self.fileExtension = model.fileExtension
         self.relativePath = model.relativePath
         self.isFavorite = model.isFavorite
+        self.videoWidth = model.videoWidth
+        self.videoHeight = model.videoHeight
+        self.videoCodec = model.videoCodec
+        self.isHDR = model.isHDR
     }
 
     public func toDomain() -> VideoItem {
@@ -93,7 +101,11 @@ public final class SDVideoItem {
             lastViewedAt: lastViewedAt,
             fileExtension: fileExtension,
             relativePath: relativePath,
-            isFavorite: isFavorite
+            isFavorite: isFavorite,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            videoCodec: videoCodec,
+            isHDR: isHDR
         )
     }
 }
