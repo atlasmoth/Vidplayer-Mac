@@ -524,11 +524,14 @@ public struct SmartAIHubSheetView: View {
                     .padding(16)
                     .background(RoundedRectangle(cornerRadius: 16).fill(VidplayerTheme.surfaceLow))
                     .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(VidplayerTheme.hairline))
+
+                    // Gradium Phonon 31M TTS Card (Core ML 8 · Apple Neural Engine)
+                    phononTTSCard
                 }
                 .padding(20)
             }
         }
-        .frame(width: 620, height: 540)
+        .frame(width: 640, height: 600)
         .background(VidplayerTheme.canvas)
         .task {
             let prefs = await container.preferences.loadPreferences()
@@ -548,6 +551,103 @@ public struct SmartAIHubSheetView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private var phononTTSCard: some View {
+        let speech = container.speechService
+        let ph = speech.phononState
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gradium Phonon 31M TTS · Core ML (ANE)")
+                        .font(.headline)
+                        .foregroundStyle(VidplayerTheme.onSurface)
+                    Text("Ultra-low-latency (<40 ms) offline neural voices for Live AI Subtitle Dubbing (~95 MB)")
+                        .font(.caption)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+                Spacer()
+                phononStatusBadge(ph.status)
+            }
+
+            if ph.status == .downloading {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: ph.progress).tint(VidplayerTheme.accentPeach)
+                    HStack {
+                        Text("Downloading Gradium Phonon 31M Core ML bundle…")
+                            .font(.caption)
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        Spacer()
+                        Text("\(VideoFormatting.bytes(ph.downloadedBytes)) / \(VideoFormatting.bytes(ph.totalBytes))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    }
+                }
+            } else if ph.status == .compiling {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Compiling Core ML 8 model for Apple Neural Engine…")
+                        .font(.caption)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+            } else if ph.status == .ready {
+                Text("\(ph.voices.count) Gradium neural voice\(ph.voices.count == 1 ? "" : "s") active on Apple Neural Engine")
+                    .font(.caption)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            }
+
+            if let err = ph.errorMessage {
+                Text(err).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack(spacing: 10) {
+                switch ph.status {
+                case .downloading:
+                    Button("Cancel Download", role: .destructive) {
+                        speech.cancelPhononDownload()
+                    }
+                    .buttonStyle(.bordered)
+                case .compiling:
+                    EmptyView()
+                case .ready:
+                    Spacer()
+                    Button("Remove Phonon TTS", role: .destructive) {
+                        speech.deletePhononModel()
+                    }
+                    .buttonStyle(.bordered)
+                case .notDownloaded, .failed:
+                    Button {
+                        speech.downloadPhononModel()
+                    } label: {
+                        Label("Download Gradium Phonon 31M (~95 MB)", systemImage: "waveform.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(VidplayerTheme.accentPeach)
+                    .foregroundStyle(.black)
+                }
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 16).fill(VidplayerTheme.surfaceLow))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(VidplayerTheme.hairline))
+    }
+
+    @ViewBuilder
+    private func phononStatusBadge(_ status: PhononModelStatus) -> some View {
+        let (label, color): (String, Color) = switch status {
+        case .notDownloaded: ("Not Installed", VidplayerTheme.onSurfaceVariant)
+        case .downloading: ("Downloading…", VidplayerTheme.accentPeach)
+        case .compiling: ("Compiling ANE…", VidplayerTheme.aiPeriwinkle)
+        case .ready: ("Ready · ANE", Color.green)
+        case .failed: ("Failed", Color.red)
+        }
+        Text(label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(color.opacity(0.16)))
     }
 
     @ViewBuilder

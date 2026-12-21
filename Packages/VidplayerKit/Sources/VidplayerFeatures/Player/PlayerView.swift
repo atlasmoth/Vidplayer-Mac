@@ -875,12 +875,12 @@ public struct CinemaPlayerView: View {
                     }
                 }
 
-                // Offline Apple Silicon Speech-to-Text
+                // Offline Apple Silicon SpeechAnalyzer (macOS 26/27 Neural STT)
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
                         vm.generateOfflineSubtitles()
                     } label: {
-                        Label("Generate Offline Subtitles (Apple Speech)", systemImage: "waveform.badge.mic")
+                        Label("Generate Offline Subtitles (SpeechAnalyzer)", systemImage: "waveform.badge.mic")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -902,21 +902,46 @@ public struct CinemaPlayerView: View {
 
                 Divider().overlay(VidplayerTheme.hairline)
 
-                // Live AI Subtitle Dubbing
+                // Live AI Subtitle Dubbing (Gradium Phonon 31M ANE + System Fallback)
                 Toggle(
-                    "Live AI Subtitle Dubbing (with Audio Ducking)",
+                    vm.speechService.isUsingGradiumPhonon
+                        ? "Live AI Dubbing (Gradium Phonon · ANE)"
+                        : "Live AI Subtitle Dubbing (Audio Ducking)",
                     isOn: Binding(get: { vm.aiDubEnabled }, set: { vm.setAIDubEnabled($0) })
                 )
                 .font(.callout)
 
-                if vm.aiDubEnabled && !vm.speechService.availableVoices.isEmpty {
+                if vm.aiDubEnabled {
+                    if vm.speechService.phononState.status == .notDownloaded {
+                        Button {
+                            vm.speechService.downloadPhononModel()
+                        } label: {
+                            Label("Upgrade to Gradium Phonon 31M Neural Voices", systemImage: "sparkles")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    } else if vm.speechService.phononState.status == .downloading {
+                        ProgressView(value: vm.speechService.phononState.progress)
+                            .tint(VidplayerTheme.accentPeach)
+                    } else if vm.speechService.phononState.status == .compiling {
+                        Text("Compiling Gradium Phonon for Apple Neural Engine…")
+                            .font(.caption2)
+                            .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    }
+
                     Picker(
                         "Voice",
                         selection: Binding(get: { vm.aiDubVoiceIdentifier }, set: { vm.setAIDubVoice($0) })
                     ) {
-                        Text("System Best Voice").tag("")
-                        ForEach(vm.speechService.availableVoices, id: \.identifier) { voice in
-                            Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                        Text(vm.speechService.isUsingGradiumPhonon ? "Gradium Default Voice" : "System Best Voice").tag("")
+                        if !vm.speechService.phononState.voices.isEmpty {
+                            ForEach(vm.speechService.phononState.voices, id: \.self) { name in
+                                Text("Gradium · \(name.capitalized)").tag("phonon:\(name)")
+                            }
+                        } else {
+                            ForEach(vm.speechService.availableVoices, id: \.identifier) { voice in
+                                Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                            }
                         }
                     }
                 }

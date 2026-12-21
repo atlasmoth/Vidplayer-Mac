@@ -108,15 +108,16 @@ public struct VidplayerSettingsView: View {
                 set: { val in update { $0.aiDubEnabled = val } }
             ))
 
-            if !container.speechService.availableVoices.isEmpty {
-                Picker("Default Dubbing Voice", selection: Binding(
-                    get: { prefs.aiDubVoiceIdentifier },
-                    set: { val in update { $0.aiDubVoiceIdentifier = val } }
-                )) {
-                    Text("System Best Voice").tag("")
-                    ForEach(container.speechService.availableVoices, id: \.identifier) { voice in
-                        Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
-                    }
+            Picker("Default Dubbing Voice", selection: Binding(
+                get: { prefs.aiDubVoiceIdentifier },
+                set: { val in update { $0.aiDubVoiceIdentifier = val } }
+            )) {
+                Text(container.speechService.isUsingGradiumPhonon ? "Gradium Default Voice" : "System Best Voice").tag("")
+                ForEach(container.speechService.phononState.voices, id: \.self) { name in
+                    Text("Gradium Phonon · \(name.capitalized)").tag("phonon:\(name)")
+                }
+                ForEach(container.speechService.availableVoices, id: \.identifier) { voice in
+                    Text("System · \(voice.name) (\(voice.language))").tag(voice.identifier)
                 }
             }
         }
