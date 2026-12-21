@@ -154,6 +154,12 @@ public final class AppContainer {
             handleDeepLink(first)
             return
         }
+        var isDir: ObjCBool = false
+        if first.isFileURL && FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir) && isDir.boolValue {
+            if isPlayerPresented { closePlayer() }
+            Task { await libraryVM.addDroppedFolder(first) }
+            return
+        }
         let ext = first.pathExtension.lowercased()
         if VideoItem.supportedVideoExtensions.contains(ext) {
             let adHoc = VideoItem(

@@ -66,6 +66,7 @@ public struct VidplayerRootView: View {
             VideoInspectorSheet(video: video, container: container)
         }
         .task {
+            WindowBridge.shared.configureMainWindowAppearance()
             await container.bootstrap()
         }
     }
@@ -100,6 +101,11 @@ public struct LibraryShellView: View {
         }
         .dropDestination(for: URL.self) { items, _ in
             guard let url = items.first else { return false }
+            var isDir: ObjCBool = false
+            if url.isFileURL && FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue {
+                Task { await vm.addDroppedFolder(url) }
+                return true
+            }
             let ext = url.pathExtension.lowercased()
             if ["png", "jpg", "jpeg", "heic", "webp", "tiff"].contains(ext) {
                 Task { await vm.searchByImageURL(url) }
@@ -120,10 +126,10 @@ public struct LibraryShellView: View {
                     .background(VidplayerTheme.aiPeriwinkleContainer.opacity(0.25))
                     .overlay {
                         VStack(spacing: 10) {
-                            Image(systemName: "photo.badge.plus")
+                            Image(systemName: "square.and.arrow.down.on.square")
                                 .font(.system(size: 38, weight: .semibold))
                                 .foregroundStyle(VidplayerTheme.aiPeriwinkle)
-                            Text("Drop an image to search matching scenes, or a video to play")
+                            Text("Drop a folder to add to library, an image to search scenes, or a video to play")
                                 .font(.headline)
                                 .foregroundStyle(VidplayerTheme.onSurface)
                         }
@@ -267,6 +273,7 @@ public struct LibraryShellView: View {
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
+            .padding(.top, 28)
 
             Divider().overlay(VidplayerTheme.hairline)
             aiStatusCard
@@ -413,6 +420,13 @@ public struct LibraryShellView: View {
                             }
                         }
                         .padding(20)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if vm.isSelectionMode {
+                            batchSelectionBar(vm: vm)
+                                .padding(.bottom, 18)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if vm.displayedVideos.count > 12 {
@@ -564,6 +578,15 @@ public struct LibraryShellView: View {
             .fixedSize()
 
             Button {
+                vm.toggleSelectionMode()
+            } label: {
+                Image(systemName: vm.isSelectionMode ? "checkmark.circle.fill" : "checklist")
+                    .foregroundStyle(vm.isSelectionMode ? VidplayerTheme.accentPeach : VidplayerTheme.onSurface)
+            }
+            .buttonStyle(.bordered)
+            .help("Multi-select videos")
+
+            Button {
                 Task { await vm.syncAllSources() }
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -590,7 +613,8 @@ public struct LibraryShellView: View {
             .foregroundStyle(VidplayerTheme.aiPeriwinkle)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.top, 30)
+        .padding(.bottom, 12)
         .background(VidplayerTheme.surfaceLow)
     }
 
@@ -877,6 +901,57 @@ public struct LibraryShellView: View {
         }
     }
 
+    private func batchSelectionBar(vm: LibraryViewModel) -> some View {
+        HStack(spacing: 12) {
+            Text("\(vm.selectedVideoIds.count) selected")
+                .font(.callout.weight(.semibold).monospacedDigit())
+                .foregroundStyle(VidplayerTheme.onSurface)
+
+            Button("Select All") { vm.selectAllDisplayed() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+            Button { vm.batchToggleFavorite() } label: {
+                Label("Favorite", systemImage: "heart")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(vm.selectedVideoIds.isEmpty)
+
+            Menu {
+                ForEach(vm.playlists) { pl in
+                    Button(pl.name) { vm.batchAddToPlaylist(pl) }
+                }
+            } label: {
+                Label("Playlist", systemImage: "text.badge.plus")
+            }
+            .menuStyle(.borderlessButton)
+            .disabled(vm.selectedVideoIds.isEmpty || vm.playlists.isEmpty)
+
+            Button("Reveal") {
+                let urls = vm.videos.filter { vm.selectedVideoIds.contains($0.id) }.compactMap(\.url)
+                if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(vm.selectedVideoIds.isEmpty)
+
+            Button("Done") { vm.toggleSelectionMode() }
+                .buttonStyle(.borderedProminent)
+                .tint(VidplayerTheme.accentPeach)
+                .foregroundStyle(.black)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            Capsule(style: .continuous)
+                .fill(VidplayerTheme.surfaceHigh.opacity(0.96))
+                .overlay(Capsule().strokeBorder(VidplayerTheme.hairline))
+        )
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 4)
+    }
+
     // MARK: - Videos Grid / List / Detailed
 
     @ViewBuilder
@@ -890,9 +965,15 @@ public struct LibraryShellView: View {
                         video: video,
                         progress: vm.progressMap[video.id],
                         hit: vm.visualHitsByVideoId[video.id],
+                        isSelectionMode: vm.isSelectionMode,
+                        isSelected: vm.selectedVideoIds.contains(video.id),
                         hoverPreview: container.hoverPreview,
                         onOpen: { startMs in
-                            container.openVideo(video, queue: items, startPositionMs: startMs)
+                            if vm.isSelectionMode {
+                                vm.toggleSelect(videoId: video.id)
+                            } else {
+                                container.openVideo(video, queue: items, startPositionMs: startMs)
+                            }
                         }
                     )
                     .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
@@ -906,9 +987,15 @@ public struct LibraryShellView: View {
                         video: video,
                         progress: vm.progressMap[video.id],
                         hit: vm.visualHitsByVideoId[video.id],
+                        isSelectionMode: vm.isSelectionMode,
+                        isSelected: vm.selectedVideoIds.contains(video.id),
                         detailed: vm.layoutMode == .detailedList,
                         onOpen: { startMs in
-                            container.openVideo(video, queue: items, startPositionMs: startMs)
+                            if vm.isSelectionMode {
+                                vm.toggleSelect(videoId: video.id)
+                            } else {
+                                container.openVideo(video, queue: items, startPositionMs: startMs)
+                            }
                         }
                     )
                     .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
@@ -960,6 +1047,8 @@ private struct VideoGridCard: View {
     let video: VideoItem
     let progress: PlaybackProgress?
     let hit: VisualSearchHit?
+    let isSelectionMode: Bool
+    let isSelected: Bool
     let hoverPreview: HoverPreviewController
     let onOpen: (Int64?) -> Void
 
@@ -989,15 +1078,25 @@ private struct VideoGridCard: View {
                         }
                     }
                     .overlay(alignment: .topTrailing) {
-                        if video.prefersMpvBackend {
-                            Text("MPV")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .foregroundStyle(VidplayerTheme.accentPeach)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(.black.opacity(0.75)))
-                                .padding(8)
+                        HStack(spacing: 4) {
+                            if isSelectionMode {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isSelected ? VidplayerTheme.accentPeach : .white)
+                                    .shadow(radius: 3)
+                            } else {
+                                if video.isHDR {
+                                    badgePill("HDR", color: VidplayerTheme.aiPeriwinkle)
+                                }
+                                if let res = video.resolutionBadge {
+                                    badgePill(res, color: .white)
+                                }
+                                if video.prefersMpvBackend {
+                                    badgePill("MPV", color: VidplayerTheme.accentPeach)
+                                }
+                            }
                         }
+                        .padding(8)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if video.durationMs > 0 {
@@ -1047,7 +1146,7 @@ private struct VideoGridCard: View {
                     HStack(spacing: 6) {
                         Text(VideoFormatting.bytes(video.sizeBytes))
                         Text("·")
-                        Text(video.fileExtension.uppercased())
+                        Text(video.videoCodec ?? video.fileExtension.uppercased())
                         if video.isFavorite {
                             Image(systemName: "heart.fill")
                                 .foregroundStyle(VidplayerTheme.accentPeach)
@@ -1076,12 +1175,22 @@ private struct VideoGridCard: View {
             }
         }
     }
+    private func badgePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .bold, design: .rounded))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(.black.opacity(0.76)))
+    }
 }
 
 private struct VideoListRow: View {
     let video: VideoItem
     let progress: PlaybackProgress?
     let hit: VisualSearchHit?
+    let isSelectionMode: Bool
+    let isSelected: Bool
     let detailed: Bool
     let onOpen: (Int64?) -> Void
 
@@ -1090,6 +1199,10 @@ private struct VideoListRow: View {
             onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
         } label: {
             HStack(spacing: 14) {
+                if isSelectionMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? VidplayerTheme.accentPeach : VidplayerTheme.onSurfaceVariant)
+                }
                 VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
                     .frame(width: detailed ? 148 : 96, height: detailed ? 84 : 54)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1109,7 +1222,13 @@ private struct VideoListRow: View {
                             Text(VideoFormatting.duration(video.durationMs))
                         }
                         Text(VideoFormatting.bytes(video.sizeBytes))
-                        Text(video.fileExtension.uppercased())
+                        if let res = video.resolutionBadge {
+                            Text(res).foregroundStyle(VidplayerTheme.accentPeach)
+                        }
+                        if video.isHDR {
+                            Text("HDR").foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                        }
+                        Text(video.videoCodec ?? video.fileExtension.uppercased())
                         if detailed && !video.relativePath.isEmpty {
                             Text("· \(video.relativePath)")
                                 .lineLimit(1)

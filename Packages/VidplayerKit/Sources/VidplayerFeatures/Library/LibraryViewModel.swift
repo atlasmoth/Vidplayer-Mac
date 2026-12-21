@@ -42,6 +42,8 @@ public final class LibraryViewModel {
     public var inspectorVideo: VideoItem?
     public private(set) var duplicateGroups: [DuplicateGroup] = []
     public private(set) var isScanningDuplicates = false
+    public var isSelectionMode = false
+    public var selectedVideoIds: Set<String> = []
 
     public var onToast: ((String) -> Void)?
     public var onSourcesChanged: (([MediaSource]) -> Void)?
@@ -281,11 +283,20 @@ public final class LibraryViewModel {
 
     public func addFolder() async {
         guard let picked = FolderPickerBridge.pickFolder() else { return }
+        await addFolderURL(picked.url, bookmarkData: picked.bookmarkData, type: picked.sourceType)
+    }
+
+    public func addDroppedFolder(_ url: URL) async {
+        let inspected = FolderPickerBridge.inspectFolderURL(url)
+        await addFolderURL(inspected.url, bookmarkData: inspected.bookmarkData, type: inspected.sourceType)
+    }
+
+    private func addFolderURL(_ url: URL, bookmarkData: Data?, type: MediaSourceType) async {
         isSyncing = true
         let (source, added) = await repository.addFolder(
-            url: picked.url,
-            bookmarkData: picked.bookmarkData,
-            type: picked.sourceType
+            url: url,
+            bookmarkData: bookmarkData,
+            type: type
         )
         await reloadAll()
         isSyncing = false
@@ -611,44 +622,96 @@ public final class LibraryViewModel {
         }
     }
 
-    public func ensureThumbnailIfNeeded(for video: VideoItem) {
-        guard video.thumbnailPath == nil || video.durationMs == 0 else { return }
-        Task {
-            let (thumb, dur) = await repository.ensureThumbnail(for: video)
-            if let idx = videos.firstIndex(where: { $0.id == video.id }) {
-                if let thumb { videos[idx].thumbnailPath = thumb }
-                if let dur, dur > 0 { videos[idx].durationMs = dur }
-            }
+    public func toggleSelectionMode() {
+        isSelectionMode.toggle()
+        if !isSelectionMode {
+            selectedVideoIds.removeAll()
         }
+    }
+
+    public func toggleSelect(videoId: String) {
+        if selectedVideoIds.contains(videoId) {
+            selectedVideoIds.remove(videoId)
+        } else {
+            selectedVideoIds.insert(videoId)
+        }
+    }
+
+    public func selectAllDisplayed() {
+        isSelectionMode = true
+        selectedVideoIds = Set(displayedVideos.map(\.id))
+    }
+
+    public func batchToggleFavorite() {
+        let ids = Array(selectedVideoIds)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids {
+                _ = await repository.db.toggleFavorite(videoId: id)
+            }
+            videos = await repository.db.fetchAllVideos()
+            onToast?("Updated favorites for \(ids.count) video\(ids.count == 1 ? "" : "s")")
+            isSelectionMode = false
+            selectedVideoIds.removeAll()
+        }
+    }
+
+    public func batchAddToPlaylist(_ playlist: PlaylistItem) {
+        let ids = Array(selectedVideoIds)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids {
+                await repository.db.addVideoToPlaylist(playlistId: playlist.id, videoId: id)
+            }
+            playlists = await repository.db.fetchPlaylists()
+            onToast?("Added \(ids.count) video\(ids.count == 1 ? "" : "s") to \(playlist.name)")
+            isSelectionMode = false
+            selectedVideoIds.removeAll()
+        }
+    }
+
+    public func ensureThumbnailIfNeeded(for video: VideoItem) {
+        guard video.thumbnailPath == nil || video.durationMs == 0 || video.videoWidth == 0 else { return }
+        Task {
+            let probe = await repository.ensureThumbnail(for: video)
+            applyProbe(probe, to: video.id)
+        }
+    }
+
+    private func applyProbe(_ probe: VideoMetadataProbe, to videoId: String) {
+        guard let idx = videos.firstIndex(where: { $0.id == videoId }) else { return }
+        if let thumb = probe.thumbnailPath { videos[idx].thumbnailPath = thumb }
+        if let dur = probe.durationMs, dur > 0 { videos[idx].durationMs = dur }
+        if let w = probe.width, w > 0 { videos[idx].videoWidth = w }
+        if let h = probe.height, h > 0 { videos[idx].videoHeight = h }
+        if let c = probe.codec { videos[idx].videoCodec = c }
+        if let hdr = probe.isHDR { videos[idx].isHDR = hdr }
     }
 
     private func scheduleThumbnailWarmup() {
         thumbnailWarmupTask?.cancel()
-        let missing = videos.filter { $0.thumbnailPath == nil || $0.durationMs == 0 }
+        let missing = videos.filter { $0.thumbnailPath == nil || $0.durationMs == 0 || $0.videoWidth == 0 }
         guard !missing.isEmpty else { return }
 
         thumbnailWarmupTask = Task {
-            await withTaskGroup(of: (String, String?, Int64?).self) { group in
+            await withTaskGroup(of: (String, VideoMetadataProbe).self) { group in
                 let maxConcurrent = 4
                 var iterator = missing.makeIterator()
                 for _ in 0 ..< maxConcurrent {
                     if let next = iterator.next() {
                         group.addTask { [repository] in
                             let res = await repository.ensureThumbnail(for: next)
-                            return (next.id, res.0, res.1)
+                            return (next.id, res)
                         }
                     }
                 }
-                while let (videoId, thumb, dur) = await group.next() {
+                while let (videoId, probe) = await group.next() {
                     if Task.isCancelled { break }
-                    if let idx = videos.firstIndex(where: { $0.id == videoId }) {
-                        if let thumb { videos[idx].thumbnailPath = thumb }
-                        if let dur, dur > 0 { videos[idx].durationMs = dur }
-                    }
+                    applyProbe(probe, to: videoId)
                     if let next = iterator.next() {
                         group.addTask { [repository] in
                             let res = await repository.ensureThumbnail(for: next)
-                            return (next.id, res.0, res.1)
+                            return (next.id, res)
                         }
                     }
                 }
