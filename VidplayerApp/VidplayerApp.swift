@@ -88,7 +88,7 @@ struct VidplayerApp: App {
                         container.libraryVM.selectAllDisplayed()
                     }
                 }
-                .keyboardShortcut("a", modifiers: [.command])
+                .keyboardShortcut("a", modifiers: [.command, .shift])
 
                 Button("Refresh Sources") {
                     Task { await container.libraryVM.syncAllSources() }
