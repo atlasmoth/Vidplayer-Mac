@@ -1161,6 +1161,26 @@ public struct LibraryShellView: View {
 
 // MARK: - Grid Card with Live Hover Preview
 
+private struct CardHoverPreviewOverlay: View {
+    let videoId: String
+    let hoverPreview: HoverPreviewController
+
+    var body: some View {
+        if hoverPreview.activeVideoId == videoId {
+            GeometryReader { geo in
+                AVPlayerSurfaceView(player: hoverPreview.player, resizeMode: .fill)
+                    .allowsHitTesting(false)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        if case let .active(loc) = phase, geo.size.width > 10 {
+                            hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
+                        }
+                    }
+            }
+        }
+    }
+}
+
 private struct VideoGridCard: View {
     let video: VideoItem
     let progress: PlaybackProgress?
@@ -1174,20 +1194,22 @@ private struct VideoGridCard: View {
     @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
-        let isPreviewing = hoverPreview.activeVideoId == video.id
         Button {
             onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                GeometryReader { geo in
-                    ZStack {
-                        VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
-                        if isPreviewing {
-                            AVPlayerSurfaceView(player: hoverPreview.player, resizeMode: .fill)
-                                .allowsHitTesting(false)
-                        }
+                Color.clear
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay {
+                        VideoThumbnailImage(
+                            path: video.thumbnailPath,
+                            fallbackHue: VideoFormatting.hue(for: video.id),
+                            maxPixelSize: 520
+                        )
                     }
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .overlay {
+                        CardHoverPreviewOverlay(videoId: video.id, hoverPreview: hoverPreview)
+                    }
                     .clipped()
                     .overlay(alignment: .topLeading) {
                         HStack(spacing: 4) {
@@ -1242,28 +1264,16 @@ private struct VideoGridCard: View {
                                 Rectangle().fill(Color.black.opacity(0.45))
                                 Rectangle()
                                     .fill(VidplayerTheme.accentPeach)
-                                    .frame(width: geo.size.width * p.progressFraction)
+                                    .scaleEffect(x: p.progressFraction, y: 1, anchor: .leading)
                             }
                             .frame(height: 3)
                         }
                     }
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case let .active(loc):
-                            if isPreviewing && geo.size.width > 10 {
-                                hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
-                            }
-                        case .ended:
-                            break
-                        }
-                    }
-                }
-                .aspectRatio(16 / 9, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isHovered ? VidplayerTheme.accentPeach.opacity(0.65) : VidplayerTheme.hairline, lineWidth: isHovered ? 1.5 : 1)
-                )
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(isHovered ? VidplayerTheme.accentPeach.opacity(0.7) : VidplayerTheme.hairline, lineWidth: isHovered ? 1.5 : 1)
+                    )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(video.title)
@@ -1285,8 +1295,6 @@ private struct VideoGridCard: View {
             }
         }
         .buttonStyle(.plain)
-        .scaleEffect(isHovered ? 1.015 : 1.0)
-        .animation(.easeOut(duration: 0.16), value: isHovered)
         .onHover { hovering in
             isHovered = hovering
             hoverTask?.cancel()
@@ -1330,7 +1338,11 @@ private struct VideoListRow: View {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(isSelected ? VidplayerTheme.accentPeach : VidplayerTheme.onSurfaceVariant)
                 }
-                VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
+                VideoThumbnailImage(
+                    path: video.thumbnailPath,
+                    fallbackHue: VideoFormatting.hue(for: video.id),
+                    maxPixelSize: detailed ? 320 : 220
+                )
                     .frame(width: detailed ? 148 : 96, height: detailed ? 84 : 54)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
@@ -1387,50 +1399,113 @@ private struct VideoListRow: View {
 public struct VideoThumbnailImage: View {
     public let path: String?
     public var fallbackHue: Double = 0.08
+    public var maxPixelSize: Int = 480
 
-    public init(path: String?, fallbackHue: Double = 0.08) {
+    @State private var asyncImage: CGImage?
+    @State private var loadedKey: String?
+
+    public init(path: String?, fallbackHue: Double = 0.08, maxPixelSize: Int = 480) {
         self.path = path
         self.fallbackHue = fallbackHue
+        self.maxPixelSize = maxPixelSize
     }
 
     public var body: some View {
-        if let path, let image = ThumbnailImageCache.shared.image(forPath: path) {
-            Image(nsImage: image)
-                .resizable()
-                .scaledToFill()
-        } else {
-            LinearGradient(
-                colors: [
-                    Color(hue: fallbackHue, saturation: 0.35, brightness: 0.24),
-                    VidplayerTheme.surfaceHigh,
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+        let cacheKey = path.map { "\($0)#\(maxPixelSize)" }
+        let displayImage: CGImage? = {
+            guard let cacheKey else { return nil }
+            if let hit = ThumbnailImageCache.shared.cachedImage(forKey: cacheKey) {
+                return hit
+            }
+            return loadedKey == cacheKey ? asyncImage : nil
+        }()
+
+        Group {
+            if let displayImage {
+                Image(decorative: displayImage, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(hue: fallbackHue, saturation: 0.35, brightness: 0.24),
+                        VidplayerTheme.surfaceHigh,
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .overlay {
+                    Image(systemName: "film")
+                        .font(.title2)
+                        .foregroundStyle(Color.white.opacity(0.28))
+                }
+            }
+        }
+        .task(id: cacheKey) {
+            guard let path, let cacheKey else { return }
+            if ThumbnailImageCache.shared.cachedImage(forKey: cacheKey) != nil { return }
+            let decoded = await ThumbnailImageCache.shared.loadImage(
+                forPath: path,
+                key: cacheKey,
+                maxPixelSize: maxPixelSize
             )
-            .overlay {
-                Image(systemName: "film")
-                    .font(.title2)
-                    .foregroundStyle(Color.white.opacity(0.28))
+            if !Task.isCancelled, let decoded {
+                loadedKey = cacheKey
+                asyncImage = decoded
             }
         }
     }
 }
 
-@MainActor
-private final class ThumbnailImageCache {
+private final class ThumbnailImageCache: @unchecked Sendable {
     static let shared = ThumbnailImageCache()
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache = NSCache<NSString, CGImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: Task<CGImage?, Never>] = [:]
 
     private init() {
-        cache.countLimit = 400
+        cache.countLimit = 600
+        cache.totalCostLimit = 180 * 1024 * 1024
     }
 
-    func image(forPath path: String) -> NSImage? {
-        let key = path as NSString
-        if let hit = cache.object(forKey: key) { return hit }
-        guard let loaded = NSImage(contentsOfFile: path) else { return nil }
-        cache.setObject(loaded, forKey: key)
-        return loaded
+    func cachedImage(forKey key: String) -> CGImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func loadImage(forPath path: String, key: String, maxPixelSize: Int) async -> CGImage? {
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit
+        }
+
+        let task: Task<CGImage?, Never> = lock.withLock {
+            if let existing = inFlight[key] {
+                return existing
+            }
+            let created = Task.detached(priority: .userInitiated) { [cache] () -> CGImage? in
+                let url = URL(fileURLWithPath: path)
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+                ]
+                guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                    return nil
+                }
+                let cost = cg.bytesPerRow * cg.height
+                cache.setObject(cg, forKey: key as NSString, cost: cost)
+                return cg
+            }
+            inFlight[key] = created
+            return created
+        }
+
+        let result = await task.value
+        _ = lock.withLock {
+            inFlight.removeValue(forKey: key)
+        }
+        return result
     }
 }
 
