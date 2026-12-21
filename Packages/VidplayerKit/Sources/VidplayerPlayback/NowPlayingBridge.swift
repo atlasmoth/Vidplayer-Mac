@@ -22,60 +22,7 @@ public final class NowPlayingBridge {
     public func activate() {
         guard !isConfigured else { return }
         isConfigured = true
-        let center = MPRemoteCommandCenter.shared()
-
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPlay?() }
-            return .success
-        }
-
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPause?() }
-            return .success
-        }
-
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onTogglePlayPause?() }
-            return .success
-        }
-
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onNextTrack?() }
-            return .success
-        }
-
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onPreviousTrack?() }
-            return .success
-        }
-
-        center.skipBackwardCommand.isEnabled = true
-        center.skipBackwardCommand.preferredIntervals = [5]
-        center.skipBackwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 5
-            Task { @MainActor in self?.onSkipByMs?(-Int64(interval * 1_000)) }
-            return .success
-        }
-
-        center.skipForwardCommand.isEnabled = true
-        center.skipForwardCommand.preferredIntervals = [5]
-        center.skipForwardCommand.addTarget { [weak self] event in
-            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 5
-            Task { @MainActor in self?.onSkipByMs?(Int64(interval * 1_000)) }
-            return .success
-        }
-
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self?.onSeekToMs?(Int64(max(0, posEvent.positionTime) * 1_000)) }
-            return .success
-        }
+        Self.registerRemoteCommands(owner: self)
     }
 
     public func update(
@@ -98,8 +45,11 @@ public final class NowPlayingBridge {
         if let path = video.thumbnailPath {
             if cachedArtworkPath != path {
                 cachedArtworkPath = path
-                if let img = NSImage(contentsOfFile: path) {
-                    cachedArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                   let img = NSImage(data: data),
+                   img.size.width > 0, img.size.height > 0
+                {
+                    cachedArtwork = Self.makeArtwork(imageData: data, boundsSize: img.size)
                 } else {
                     cachedArtwork = nil
                 }
@@ -118,5 +68,71 @@ public final class NowPlayingBridge {
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
         center.playbackState = .stopped
+    }
+
+    // Constructed in a nonisolated context so Swift 6 does NOT emit a MainActor
+    // dispatch_assert_queue check inside closures invoked on MediaPlayer's background queue.
+    public nonisolated static func makeArtwork(imageData: Data, boundsSize: CGSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: boundsSize) { _ in
+            NSImage(data: imageData) ?? NSImage(size: boundsSize)
+        }
+    }
+
+    private nonisolated static func registerRemoteCommands(owner: NowPlayingBridge) {
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak owner] _ in
+            Task { @MainActor in owner?.onPlay?() }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak owner] _ in
+            Task { @MainActor in owner?.onPause?() }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak owner] _ in
+            Task { @MainActor in owner?.onTogglePlayPause?() }
+            return .success
+        }
+
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { [weak owner] _ in
+            Task { @MainActor in owner?.onNextTrack?() }
+            return .success
+        }
+
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { [weak owner] _ in
+            Task { @MainActor in owner?.onPreviousTrack?() }
+            return .success
+        }
+
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [5]
+        center.skipBackwardCommand.addTarget { [weak owner] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 5
+            Task { @MainActor in owner?.onSkipByMs?(-Int64(interval * 1_000)) }
+            return .success
+        }
+
+        center.skipForwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [5]
+        center.skipForwardCommand.addTarget { [weak owner] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 5
+            Task { @MainActor in owner?.onSkipByMs?(Int64(interval * 1_000)) }
+            return .success
+        }
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak owner] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let targetMs = Int64(max(0, posEvent.positionTime) * 1_000)
+            Task { @MainActor in owner?.onSeekToMs?(targetMs) }
+            return .success
+        }
     }
 }

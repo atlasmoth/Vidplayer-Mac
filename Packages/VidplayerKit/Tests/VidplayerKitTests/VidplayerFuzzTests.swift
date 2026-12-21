@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import MediaPlayer
 import SwiftData
 import Testing
 @testable import VidplayerData
@@ -301,5 +302,17 @@ struct VidplayerFuzzTests {
         // dHash Hamming sanity
         #expect(DuplicateFinderService.hammingDistance(0xFFFFFFFFFFFFFFFF, 0) == 64)
         #expect(DuplicateFinderService.fingerprintSimilarity([0x1234], [0x1234]) == 1.0)
+    }
+
+    @Test("NowPlayingBridge artwork handler runs safely on a non-main MediaPlayer background queue")
+    func nowPlayingArtworkBackgroundQueueSafety() async {
+        let artwork = NowPlayingBridge.makeArtwork(imageData: Data(), boundsSize: CGSize(width: 120, height: 68))
+        let resolvedSize: CGSize = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let img = artwork.image(at: CGSize(width: 120, height: 68))
+                continuation.resume(returning: img?.size ?? .zero)
+            }
+        }
+        #expect(resolvedSize.width == 120 && resolvedSize.height == 68)
     }
 }
