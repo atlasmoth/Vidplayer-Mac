@@ -243,17 +243,58 @@ public struct SubtitleGenerationProgress: Hashable, Sendable {
     }
 }
 
+public enum DuplicateMatchKind: String, Codable, Sendable, CaseIterable, Identifiable {
+    case exactHash = "Exact Copy"
+    case reencode = "Re-encode"
+    case trimmedClip = "Shorter Clip"
+
+    public var id: String { rawValue }
+}
+
+public struct DuplicateScanProgress: Hashable, Sendable {
+    public var isScanning: Bool
+    public var stageLabel: String
+    public var processed: Int
+    public var total: Int
+
+    public init(isScanning: Bool = false, stageLabel: String = "", processed: Int = 0, total: Int = 0) {
+        self.isScanning = isScanning
+        self.stageLabel = stageLabel
+        self.processed = processed
+        self.total = total
+    }
+
+    public var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(max(Double(processed) / Double(total), 0), 1)
+    }
+}
+
 public struct DuplicateGroup: Identifiable, Hashable, Sendable {
     public let id: String
+    public let kind: DuplicateMatchKind
     public let videos: [VideoItem]
+    public let recommendedKeeperId: String
     public let similarity: Float
-    public let isExactByteMatch: Bool
 
-    public init(id: String = UUID().uuidString, videos: [VideoItem], similarity: Float, isExactByteMatch: Bool) {
+    public init(
+        id: String = UUID().uuidString,
+        kind: DuplicateMatchKind,
+        videos: [VideoItem],
+        recommendedKeeperId: String? = nil,
+        similarity: Float
+    ) {
         self.id = id
+        self.kind = kind
         self.videos = videos
+        self.recommendedKeeperId = recommendedKeeperId ?? videos.first?.id ?? ""
         self.similarity = similarity
-        self.isExactByteMatch = isExactByteMatch
+    }
+
+    public var isExactByteMatch: Bool { kind == .exactHash }
+
+    public var reclaimableBytes: Int64 {
+        videos.filter { $0.id != recommendedKeeperId }.reduce(0) { $0 + max(0, $1.sizeBytes) }
     }
 }
 

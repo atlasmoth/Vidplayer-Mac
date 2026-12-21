@@ -198,6 +198,7 @@ public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiab
     case folders
     case favorites
     case playlists
+    case duplicates
 
     public var id: String { rawValue }
 
@@ -207,6 +208,7 @@ public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiab
         case .folders: "Folders"
         case .favorites: "Favorites"
         case .playlists: "Playlists"
+        case .duplicates: "Duplicates"
         }
     }
 
@@ -216,6 +218,7 @@ public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiab
         case .folders: "folder"
         case .favorites: "heart"
         case .playlists: "text.badge.star"
+        case .duplicates: "square.on.square.dashed"
         }
     }
 }
