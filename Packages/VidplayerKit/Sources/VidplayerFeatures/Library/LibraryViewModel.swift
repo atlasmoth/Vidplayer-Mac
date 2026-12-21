@@ -1,0 +1,658 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import VidplayerData
+import VidplayerIntelligence
+import VidplayerModels
+import VidplayerPlatform
+
+@MainActor
+@Observable
+public final class LibraryViewModel {
+    private let repository: LibraryRepository
+    private let preferences: PreferencesStore
+    private let indexCoordinator: VisualIndexCoordinator
+
+    public private(set) var sources: [MediaSource] = []
+    public private(set) var videos: [VideoItem] = []
+    public private(set) var progressMap: [String: PlaybackProgress] = [:]
+    public private(set) var playlists: [PlaylistItem] = []
+    public private(set) var smartCollections: [SmartCollection] = []
+    public private(set) var searchHistory: [SearchHistoryEntry] = []
+    public private(set) var unlockedSourceIds: Set<String> = []
+
+    public var activeSourceId: String?
+    public var viewMode: LibraryViewMode = .all
+    public var layoutMode: LibraryLayoutMode = .grid
+    public var sortField: SortField = .createdAt
+    public var sortDirection: SortDirection = .descending
+    public var selectedFolderPath: String?
+    public var selectedPlaylistId: String?
+    public var activeSmartCollection: SmartCollection?
+
+    public var searchText: String = ""
+    public var searchFocusRequestID = UUID()
+    public private(set) var activeImageSearchPath: String?
+    public private(set) var activeImageSearchLabel: String?
+    public private(set) var activeSimilarVideo: VideoItem?
+    public private(set) var visualHitsByVideoId: [String: VisualSearchHit] = [:]
+    public private(set) var isVisualSearching = false
+
+    public private(set) var isSyncing = false
+    public var inspectorVideo: VideoItem?
+    public private(set) var duplicateGroups: [DuplicateGroup] = []
+    public private(set) var isScanningDuplicates = false
+
+    public var onToast: ((String) -> Void)?
+    public var onSourcesChanged: (([MediaSource]) -> Void)?
+
+    private var textSearchTask: Task<Void, Never>?
+    private var historyRecordTask: Task<Void, Never>?
+    private var thumbnailWarmupTask: Task<Void, Never>?
+
+    public init(
+        repository: LibraryRepository,
+        preferences: PreferencesStore,
+        indexCoordinator: VisualIndexCoordinator
+    ) {
+        self.repository = repository
+        self.preferences = preferences
+        self.indexCoordinator = indexCoordinator
+    }
+
+    public func bootstrap() async {
+        let prefs = await preferences.loadPreferences()
+        activeSourceId = prefs.activeSourceId
+        viewMode = prefs.libraryViewMode
+        layoutMode = prefs.libraryLayoutMode
+        sortField = prefs.sortField
+        sortDirection = prefs.sortDirection
+        smartCollections = await preferences.loadSmartCollections()
+        searchHistory = await preferences.loadSearchHistory()
+
+        await reloadAll()
+        if !sources.isEmpty {
+            await syncAllSources(silent: true)
+        }
+    }
+
+    public func reloadAll() async {
+        sources = await repository.db.fetchSources()
+        if let active = activeSourceId, !sources.contains(where: { $0.id == active }) {
+            activeSourceId = nil
+        }
+        videos = await repository.db.fetchAllVideos()
+        progressMap = await repository.db.fetchProgressMap()
+        playlists = await repository.db.fetchPlaylists()
+        onSourcesChanged?(sources)
+        scheduleThumbnailWarmup()
+    }
+
+    public func reloadProgressAndVideos() async {
+        videos = await repository.db.fetchAllVideos()
+        progressMap = await repository.db.fetchProgressMap()
+    }
+
+    public var lockedSourceIds: Set<String> {
+        Set(sources.filter { $0.isLocked && !unlockedSourceIds.contains($0.id) }.map(\.id))
+    }
+
+    public var hasActiveVisualFilter: Bool {
+        activeImageSearchPath != nil || activeSimilarVideo != nil || activeSmartCollection != nil
+    }
+
+    public var hasActiveSearch: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasActiveVisualFilter
+    }
+
+    public var continueWatchingVideos: [VideoItem] {
+        let locked = lockedSourceIds
+        return videos
+            .filter { video in
+                guard !locked.contains(video.sourceId) else { return false }
+                if let activeSourceId, video.sourceId != activeSourceId { return false }
+                if let progress = progressMap[video.id], progress.shouldResume { return true }
+                return video.lastViewedAt != nil
+            }
+            .sorted { a, b in
+                let aDate = max(progressMap[a.id]?.updatedAt ?? .distantPast, a.lastViewedAt ?? .distantPast)
+                let bDate = max(progressMap[b.id]?.updatedAt ?? .distantPast, b.lastViewedAt ?? .distantPast)
+                return aDate > bDate
+            }
+            .prefix(16)
+            .map { $0 }
+    }
+
+    public var folders: [FolderEntry] {
+        let base = baseVisibleVideos()
+        var grouped: [String: [VideoItem]] = [:]
+        for v in base {
+            let folder = v.folderPath.isEmpty ? "Root" : v.folderPath
+            grouped[folder, default: []].append(v)
+        }
+        return grouped.map { path, items in
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            return FolderEntry(
+                path: path,
+                name: name.isEmpty ? "Root" : name,
+                videoCount: items.count,
+                previewThumbnailPath: items.compactMap(\.thumbnailPath).first
+            )
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    public var displayedVideos: [VideoItem] {
+        var list = baseVisibleVideos()
+
+        if activeImageSearchPath != nil || activeSimilarVideo != nil || activeSmartCollection != nil {
+            let hits = visualHitsByVideoId
+            list = list.filter { hits[$0.id] != nil }
+            return list.sorted { (hits[$0.id]?.score ?? 0) > (hits[$1.id]?.score ?? 0) }
+        }
+
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let queryLower = trimmed.lowercased()
+            let hits = visualHitsByVideoId
+            list = list.filter { video in
+                video.title.lowercased().contains(queryLower)
+                    || video.fileName.lowercased().contains(queryLower)
+                    || video.relativePath.lowercased().contains(queryLower)
+                    || hits[video.id] != nil
+            }
+            if !hits.isEmpty {
+                return list.sorted { a, b in
+                    let aText = a.title.lowercased().contains(queryLower) ? Float(0.25) : 0
+                    let bText = b.title.lowercased().contains(queryLower) ? Float(0.25) : 0
+                    let aScore = (hits[a.id]?.score ?? 0) + aText
+                    let bScore = (hits[b.id]?.score ?? 0) + bText
+                    if aScore != bScore { return aScore > bScore }
+                    return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+                }
+            }
+        }
+
+        return sortVideos(list)
+    }
+
+    private func baseVisibleVideos() -> [VideoItem] {
+        let locked = lockedSourceIds
+        var list = videos.filter { !locked.contains($0.sourceId) }
+
+        if let activeSourceId {
+            list = list.filter { $0.sourceId == activeSourceId }
+        }
+
+        switch viewMode {
+        case .all:
+            break
+        case .favorites:
+            list = list.filter(\.isFavorite)
+        case .folders:
+            if let folder = selectedFolderPath {
+                list = list.filter { ($0.folderPath.isEmpty ? "Root" : $0.folderPath) == folder }
+            }
+        case .playlists:
+            if let pid = selectedPlaylistId, let pl = playlists.first(where: { $0.id == pid }) {
+                let idSet = Set(pl.videoIds)
+                let order = Dictionary(uniqueKeysWithValues: pl.videoIds.enumerated().map { ($1, $0) })
+                list = list.filter { idSet.contains($0.id) }
+                    .sorted { (order[$0.id] ?? Int.max) < (order[$1.id] ?? Int.max) }
+                return list
+            }
+        }
+        return list
+    }
+
+    private func sortVideos(_ list: [VideoItem]) -> [VideoItem] {
+        let asc = sortDirection == .ascending
+        return list.sorted { a, b in
+            let comparison: Bool
+            switch sortField {
+            case .createdAt:
+                comparison = a.createdAt < b.createdAt
+            case .title:
+                comparison = a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            case .size:
+                comparison = a.sizeBytes < b.sizeBytes
+            case .duration:
+                comparison = a.durationMs < b.durationMs
+            case .lastViewed:
+                let ad = a.lastViewedAt ?? .distantPast
+                let bd = b.lastViewedAt ?? .distantPast
+                comparison = ad < bd
+            }
+            return asc ? comparison : !comparison
+        }
+    }
+
+    // MARK: - Navigation & Preferences
+
+    public func selectSource(_ sourceId: String?) {
+        activeSourceId = sourceId
+        selectedFolderPath = nil
+        activeSmartCollection = nil
+        Task {
+            _ = await preferences.updatePreferences { $0.activeSourceId = sourceId }
+        }
+        if let sourceId, let src = sources.first(where: { $0.id == sourceId }),
+           src.isLocked && !unlockedSourceIds.contains(sourceId)
+        {
+            Task { await unlockSource(src) }
+        }
+    }
+
+    public func setViewMode(_ mode: LibraryViewMode) {
+        viewMode = mode
+        activeSmartCollection = nil
+        if mode != .folders { selectedFolderPath = nil }
+        if mode != .playlists { selectedPlaylistId = nil }
+        Task {
+            _ = await preferences.updatePreferences { $0.libraryViewMode = mode }
+        }
+    }
+
+    public func setLayoutMode(_ mode: LibraryLayoutMode) {
+        layoutMode = mode
+        Task {
+            _ = await preferences.updatePreferences { $0.libraryLayoutMode = mode }
+        }
+    }
+
+    public func setSortField(_ field: SortField) {
+        if sortField == field {
+            sortDirection = sortDirection.toggled
+        } else {
+            sortField = field
+            sortDirection = field == .title ? .ascending : .descending
+        }
+        let f = sortField
+        let d = sortDirection
+        Task {
+            _ = await preferences.updatePreferences {
+                $0.sortField = f
+                $0.sortDirection = d
+            }
+        }
+    }
+
+    // MARK: - Sources & Vault
+
+    public func addFolder() async {
+        guard let picked = FolderPickerBridge.pickFolder() else { return }
+        isSyncing = true
+        let (source, added) = await repository.addFolder(
+            url: picked.url,
+            bookmarkData: picked.bookmarkData,
+            type: picked.sourceType
+        )
+        await reloadAll()
+        isSyncing = false
+        onToast?("Added \(source.name) (\(source.videoCount) videos)")
+        if added > 0 && indexCoordinator.modelState.status == .ready {
+            indexCoordinator.startIndexing(forceReindex: false, ignorePowerConstraint: false)
+        }
+    }
+
+    public func syncSource(_ source: MediaSource) async {
+        isSyncing = true
+        let added = await repository.syncSource(source)
+        await reloadAll()
+        isSyncing = false
+        onToast?("Synced \(source.name)\(added > 0 ? " (+\(added) new)" : "")")
+        if added > 0 && indexCoordinator.modelState.status == .ready {
+            indexCoordinator.startIndexing(forceReindex: false, ignorePowerConstraint: false)
+        }
+    }
+
+    public func syncAllSources(silent: Bool = false) async {
+        guard !isSyncing else { return }
+        isSyncing = true
+        let added = await repository.syncAllSources()
+        await reloadAll()
+        isSyncing = false
+        if !silent {
+            onToast?(added > 0 ? "Found \(added) new video\(added == 1 ? "" : "s")" : "Library is up to date")
+        }
+        if added > 0 && indexCoordinator.modelState.status == .ready {
+            indexCoordinator.startIndexing(forceReindex: false, ignorePowerConstraint: false)
+        }
+    }
+
+    public func deleteSource(_ source: MediaSource) async {
+        await repository.db.deleteSource(id: source.id)
+        unlockedSourceIds.remove(source.id)
+        if activeSourceId == source.id { activeSourceId = nil }
+        await reloadAll()
+        let remainingIds = Set(videos.map(\.id))
+        await indexCoordinator.vectorStore.pruneDeleted(validVideoIds: remainingIds)
+        await indexCoordinator.refreshState()
+        onToast?("Removed \(source.name)")
+    }
+
+    public func toggleSourceLock(_ source: MediaSource) async {
+        let authenticated = await TouchIDVault.authenticate(
+            reason: source.isLocked ? "Unlock \(source.name) in Vidplayer" : "Lock \(source.name) with Touch ID Vault"
+        )
+        guard authenticated else { return }
+        let newLocked = !source.isLocked
+        await repository.db.setSourceLocked(id: source.id, locked: newLocked)
+        if newLocked {
+            unlockedSourceIds.remove(source.id)
+        } else {
+            unlockedSourceIds.insert(source.id)
+        }
+        await reloadAll()
+        onToast?(newLocked ? "\(source.name) locked in Vault" : "\(source.name) unlocked")
+    }
+
+    public func unlockSource(_ source: MediaSource) async {
+        let ok = await TouchIDVault.authenticate(reason: "Unlock \(source.name) in Vidplayer")
+        if ok {
+            unlockedSourceIds.insert(source.id)
+            onToast?("Unlocked \(source.name)")
+        }
+    }
+
+    // MARK: - Search (Text, Image, Similar Video, Smart Collections & History)
+
+    public func updateSearchText(_ value: String) {
+        searchText = value
+        activeImageSearchPath = nil
+        activeImageSearchLabel = nil
+        activeSimilarVideo = nil
+        activeSmartCollection = nil
+
+        textSearchTask?.cancel()
+        historyRecordTask?.cancel()
+
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            visualHitsByVideoId = [:]
+            isVisualSearching = false
+            return
+        }
+
+        if indexCoordinator.modelState.status == .ready {
+            isVisualSearching = true
+            let sourceFilter = activeSourceId
+            let locked = lockedSourceIds
+            textSearchTask = Task {
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled else { return }
+                let hits = await indexCoordinator.searchByText(
+                    query: trimmed,
+                    activeSourceId: sourceFilter,
+                    lockedSourceIds: locked
+                )
+                guard !Task.isCancelled else { return }
+                visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
+                isVisualSearching = false
+            }
+        }
+
+        historyRecordTask = Task {
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            let entry = SearchHistoryEntry(kind: .text, label: trimmed, queryText: trimmed)
+            searchHistory = await preferences.recordSearchHistory(entry)
+        }
+    }
+
+    public func clearSearch(refocus: Bool = true) {
+        textSearchTask?.cancel()
+        historyRecordTask?.cancel()
+        searchText = ""
+        activeImageSearchPath = nil
+        activeImageSearchLabel = nil
+        activeSimilarVideo = nil
+        activeSmartCollection = nil
+        visualHitsByVideoId = [:]
+        isVisualSearching = false
+        if refocus {
+            searchFocusRequestID = UUID()
+        }
+    }
+
+    public func pickAndSearchByImage() {
+        guard let url = FolderPickerBridge.pickImageURL() else { return }
+        Task { await searchByImageURL(url) }
+    }
+
+    public func searchByImageURL(_ url: URL) async {
+        guard indexCoordinator.modelState.status == .ready else {
+            onToast?("Download Mistral Clipstral in AI Hub to search by image")
+            return
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else {
+            onToast?("Could not decode image")
+            return
+        }
+        await searchByCGImage(cg, label: url.lastPathComponent)
+    }
+
+    public func searchByCGImage(_ cgImage: CGImage, label: String) async {
+        guard indexCoordinator.modelState.status == .ready else {
+            onToast?("Download Mistral Clipstral in AI Hub to search by image")
+            return
+        }
+        textSearchTask?.cancel()
+        searchText = ""
+        activeSimilarVideo = nil
+        activeSmartCollection = nil
+        activeImageSearchLabel = label
+        let persistedPath = await preferences.persistHistoryImage(cgImage)
+        activeImageSearchPath = persistedPath
+        isVisualSearching = true
+
+        if let persistedPath {
+            let entry = SearchHistoryEntry(kind: .image, label: label, imagePath: persistedPath)
+            searchHistory = await preferences.recordSearchHistory(entry)
+        }
+
+        let hits = await indexCoordinator.searchByImage(
+            cgImage: cgImage,
+            activeSourceId: activeSourceId,
+            lockedSourceIds: lockedSourceIds
+        )
+        visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
+        isVisualSearching = false
+        if hits.isEmpty {
+            onToast?("No matching scenes found yet — make sure videos are indexed")
+        }
+    }
+
+    public func searchSimilarToVideo(_ video: VideoItem) async {
+        guard indexCoordinator.modelState.status == .ready else {
+            onToast?("Download Mistral Clipstral in AI Hub to find similar scenes")
+            return
+        }
+        textSearchTask?.cancel()
+        searchText = ""
+        activeImageSearchPath = nil
+        activeImageSearchLabel = nil
+        activeSmartCollection = nil
+        activeSimilarVideo = video
+        isVisualSearching = true
+
+        let entry = SearchHistoryEntry(
+            kind: .video,
+            label: video.title,
+            imagePath: video.thumbnailPath,
+            videoId: video.id
+        )
+        searchHistory = await preferences.recordSearchHistory(entry)
+
+        let hits = await indexCoordinator.searchSimilarToVideo(
+            video,
+            activeSourceId: activeSourceId,
+            lockedSourceIds: lockedSourceIds
+        )
+        visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
+        isVisualSearching = false
+    }
+
+    public func replaySearchHistory(_ entry: SearchHistoryEntry) {
+        switch entry.kind {
+        case .text:
+            if let q = entry.queryText {
+                updateSearchText(q)
+            }
+        case .image:
+            if let path = entry.imagePath, FileManager.default.fileExists(atPath: path) {
+                Task { await searchByImageURL(URL(fileURLWithPath: path)) }
+            }
+        case .video:
+            if let vid = entry.videoId, let video = videos.first(where: { $0.id == vid }) {
+                Task { await searchSimilarToVideo(video) }
+            }
+        }
+    }
+
+    public func removeSearchHistory(_ entry: SearchHistoryEntry) {
+        Task {
+            searchHistory = await preferences.removeSearchHistoryEntry(id: entry.id)
+        }
+    }
+
+    public func clearSearchHistory() {
+        Task {
+            searchHistory = await preferences.clearSearchHistory()
+            onToast?("Search history cleared")
+        }
+    }
+
+    public func saveCurrentSearchAsSmartCollection(name: String) {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        Task {
+            smartCollections = await preferences.addSmartCollection(name: name, queryText: query)
+            onToast?("Saved Smart Collection “\(name.isEmpty ? query : name)”")
+        }
+    }
+
+    public func activateSmartCollection(_ collection: SmartCollection) {
+        guard indexCoordinator.modelState.status == .ready else {
+            onToast?("Download Mistral Clipstral in AI Hub to use Smart Collections")
+            return
+        }
+        textSearchTask?.cancel()
+        searchText = ""
+        activeImageSearchPath = nil
+        activeSimilarVideo = nil
+        activeSmartCollection = collection
+        isVisualSearching = true
+
+        Task {
+            let hits = await indexCoordinator.searchByText(
+                query: collection.queryText,
+                activeSourceId: activeSourceId,
+                lockedSourceIds: lockedSourceIds
+            )
+            visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
+            isVisualSearching = false
+        }
+    }
+
+    public func deleteSmartCollection(_ collection: SmartCollection) {
+        if activeSmartCollection?.id == collection.id {
+            clearSearch(refocus: false)
+        }
+        Task {
+            smartCollections = await preferences.deleteSmartCollection(id: collection.id)
+        }
+    }
+
+    // MARK: - Favorites, Playlists, Duplicates & Thumbnails
+
+    public func toggleFavorite(_ video: VideoItem) {
+        Task {
+            _ = await repository.db.toggleFavorite(videoId: video.id)
+            videos = await repository.db.fetchAllVideos()
+        }
+    }
+
+    public func createPlaylist(name: String, initialVideoId: String? = nil) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        Task {
+            _ = await repository.db.createPlaylist(name: clean, initialVideoId: initialVideoId)
+            playlists = await repository.db.fetchPlaylists()
+            onToast?("Created playlist “\(clean)”")
+        }
+    }
+
+    public func addVideo(_ video: VideoItem, toPlaylist playlist: PlaylistItem) {
+        Task {
+            await repository.db.addVideoToPlaylist(playlistId: playlist.id, videoId: video.id)
+            playlists = await repository.db.fetchPlaylists()
+            onToast?("Added to \(playlist.name)")
+        }
+    }
+
+    public func deletePlaylist(_ playlist: PlaylistItem) {
+        if selectedPlaylistId == playlist.id { selectedPlaylistId = nil }
+        Task {
+            await repository.db.deletePlaylist(id: playlist.id)
+            playlists = await repository.db.fetchPlaylists()
+        }
+    }
+
+    public func scanDuplicates() {
+        isScanningDuplicates = true
+        let snapshot = videos
+        Task {
+            let groups = await indexCoordinator.findPerceptualDuplicates(videos: snapshot)
+            duplicateGroups = groups
+            isScanningDuplicates = false
+        }
+    }
+
+    public func ensureThumbnailIfNeeded(for video: VideoItem) {
+        guard video.thumbnailPath == nil || video.durationMs == 0 else { return }
+        Task {
+            let (thumb, dur) = await repository.ensureThumbnail(for: video)
+            if let idx = videos.firstIndex(where: { $0.id == video.id }) {
+                if let thumb { videos[idx].thumbnailPath = thumb }
+                if let dur, dur > 0 { videos[idx].durationMs = dur }
+            }
+        }
+    }
+
+    private func scheduleThumbnailWarmup() {
+        thumbnailWarmupTask?.cancel()
+        let missing = videos.filter { $0.thumbnailPath == nil || $0.durationMs == 0 }
+        guard !missing.isEmpty else { return }
+
+        thumbnailWarmupTask = Task {
+            await withTaskGroup(of: (String, String?, Int64?).self) { group in
+                let maxConcurrent = 4
+                var iterator = missing.makeIterator()
+                for _ in 0 ..< maxConcurrent {
+                    if let next = iterator.next() {
+                        group.addTask { [repository] in
+                            let res = await repository.ensureThumbnail(for: next)
+                            return (next.id, res.0, res.1)
+                        }
+                    }
+                }
+                while let (videoId, thumb, dur) = await group.next() {
+                    if Task.isCancelled { break }
+                    if let idx = videos.firstIndex(where: { $0.id == videoId }) {
+                        if let thumb { videos[idx].thumbnailPath = thumb }
+                        if let dur, dur > 0 { videos[idx].durationMs = dur }
+                    }
+                    if let next = iterator.next() {
+                        group.addTask { [repository] in
+                            let res = await repository.ensureThumbnail(for: next)
+                            return (next.id, res.0, res.1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
