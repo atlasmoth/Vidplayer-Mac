@@ -221,6 +221,12 @@ public actor ClipstralEngine {
         return try await model.embed(videoURL: url, frameCount: frameCount, size: size, transform: .keepRatio, resampler: .area)
     }
 
+    public func embedVideoFrames(_ frames: [CGImage], size: Int = 224, variantID: String = defaultVariantID, preferANE: Bool = false) async throws -> [Float] {
+        guard !frames.isEmpty else { return [] }
+        let model = try await ensureLoaded(variantID: variantID, preferANE: preferANE)
+        return try await model.embed(videoFrames: frames, size: size, transform: .keepRatio, resampler: .area)
+    }
+
     private func ensureLoaded(variantID: String, preferANE: Bool) async throws -> MistralMultimodalEmbed {
         let effectiveANE = preferANE && isANEVisionReady()
         if let loadedModel, loadedVariantID == variantID, loadedUseANE == effectiveANE {

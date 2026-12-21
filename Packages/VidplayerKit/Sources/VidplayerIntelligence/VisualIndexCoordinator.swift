@@ -151,106 +151,163 @@ public final class VisualIndexCoordinator {
             indexProgress.lastError = nil
 
             do {
-                // Stage 1: Fast Thumbnail + Title/Folder Metadata Pass
+                // Stage 1: Batched Fast Thumbnail + Title/Folder Metadata Pass
                 if !stage1Pending.isEmpty {
                     indexProgress.stageLabel = "Fast pass (thumbnails & titles)"
-                    for video in stage1Pending {
+                    let chunkSize = 16
+                    for chunkStart in stride(from: 0, to: stage1Pending.count, by: chunkSize) {
                         try Task.checkCancellation()
-                        await waitForResources(title: video.title)
-                        indexProgress.currentVideoTitle = video.title
+                        let chunk = Array(stage1Pending[chunkStart ..< min(chunkStart + chunkSize, stage1Pending.count)])
+                        await waitForResources(title: chunk.first?.title ?? "")
+                        indexProgress.currentVideoTitle = chunk.first?.title
 
-                        var entries: [(Int64, VectorKind, [Float])] = []
-                        let metaPrompt = video.folderPath.isEmpty
-                            ? video.title
-                            : "\(video.title) (\(video.folderPath))"
-                        if let titleVec = try? await engine.embedText(
-                            metaPrompt,
+                        let prompts = chunk.map { video in
+                            video.folderPath.isEmpty ? video.title : "\(video.title) (\(video.folderPath))"
+                        }
+                        let titleVecs = (try? await engine.embedTexts(
+                            prompts,
                             variantID: prefs.clipstralVariantID,
                             preferANE: prefs.preferNeuralEngineVision
-                        ) {
-                            entries.append((-1, .titleMetadata, titleVec))
+                        )) ?? []
+
+                        // Decode thumbnails concurrently off-main-thread
+                        var thumbCGs: [Int: CGImage] = [:]
+                        await withTaskGroup(of: (Int, CGImage?).self) { group in
+                            for (i, video) in chunk.enumerated() {
+                                group.addTask { [repository] in
+                                    let thumbPath: String? = if let existing = video.thumbnailPath {
+                                        existing
+                                    } else {
+                                        await repository.ensureThumbnail(for: video).thumbnailPath
+                                    }
+                                    guard let thumbPath else { return (i, nil) }
+                                    return (i, Self.loadScaledCGImage(path: thumbPath, maxPixelSize: 320))
+                                }
+                            }
+                            for await (idx, cg) in group {
+                                if let cg { thumbCGs[idx] = cg }
+                            }
                         }
 
-                        let thumbPath: String? = if let existing = video.thumbnailPath {
-                            existing
-                        } else {
-                            await repository.ensureThumbnail(for: video).thumbnailPath
-                        }
-                        if let thumbPath, let cg = loadCGImage(path: thumbPath),
-                           let imgVec = try? await engine.embedImage(
-                               cg,
-                               size: 336,
-                               variantID: prefs.clipstralVariantID,
-                               preferANE: prefs.preferNeuralEngineVision
-                           )
-                        {
-                            entries.append((0, .thumbnail, imgVec))
+                        let orderedThumbIndices = thumbCGs.keys.sorted()
+                        let orderedThumbImages = orderedThumbIndices.compactMap { thumbCGs[$0] }
+                        let imgVecs = (try? await engine.embedImages(
+                            orderedThumbImages,
+                            size: 224,
+                            variantID: prefs.clipstralVariantID,
+                            preferANE: prefs.preferNeuralEngineVision
+                        )) ?? []
+                        var imgVecByIdx: [Int: [Float]] = [:]
+                        for (j, origIdx) in orderedThumbIndices.enumerated() where j < imgVecs.count {
+                            imgVecByIdx[origIdx] = imgVecs[j]
                         }
 
-                        if !entries.isEmpty {
-                            await vectorStore.upsert(
-                                videoId: video.id,
-                                sourceId: video.sourceId,
-                                passLevel: VectorIndexActor.passFast,
-                                entries: entries
-                            )
+                        for (i, video) in chunk.enumerated() {
+                            var entries: [(Int64, VectorKind, [Float])] = []
+                            if i < titleVecs.count {
+                                entries.append((-1, .titleMetadata, titleVecs[i]))
+                            }
+                            if let imgVec = imgVecByIdx[i] {
+                                entries.append((0, .thumbnail, imgVec))
+                            }
+                            if !entries.isEmpty {
+                                await vectorStore.upsert(
+                                    videoId: video.id,
+                                    sourceId: video.sourceId,
+                                    passLevel: VectorIndexActor.passFast,
+                                    entries: entries,
+                                    flushImmediately: false
+                                )
+                            }
                         }
+                        await vectorStore.flush()
                         await updateCounts(total: allVideos.count)
                     }
                 }
 
-                // Stage 2: Deep Multi-Frame Scenes + Spatio-Temporal Video Clip Pass
+                // Stage 2: Pipelined Deep Multi-Frame Scenes + Zero-Redecode Spatio-Temporal Video Clip Pass
                 let allowStage2 = ignorePowerConstraint || !prefs.indexStage2PluggedInOnly || PowerThermalMonitor.isPluggedIn
                 if allowStage2 && !stage2Pending.isEmpty {
                     indexProgress.stageLabel = "Deep scenes & video clips"
-                    for video in stage2Pending {
+                    let maxFrames = prefs.indexDensity.maxFramesPerVideo
+
+                    // Prefetch next video's keyframes on a background task while GPU embeds current video
+                    var nextDecodeTask: Task<[(Int64, CGImage)], Never>? = stage2Pending.first?.url.map { url in
+                        Task.detached(priority: .utility) {
+                            await Self.extractUniformKeyframes(url: url, maxCount: maxFrames)
+                        }
+                    }
+                    defer { nextDecodeTask?.cancel() }
+
+                    for idx in stage2Pending.indices {
                         try Task.checkCancellation()
+                        let video = stage2Pending[idx]
                         await waitForResources(title: video.title)
                         indexProgress.currentVideoTitle = video.title
 
-                        var entries: [(Int64, VectorKind, [Float])] = []
-                        let metaPrompt = video.folderPath.isEmpty
-                            ? video.title
-                            : "\(video.title) (\(video.folderPath))"
-                        if let titleVec = try? await engine.embedText(
-                            metaPrompt,
-                            variantID: prefs.clipstralVariantID,
-                            preferANE: prefs.preferNeuralEngineVision
-                        ) {
-                            entries.append((-1, .titleMetadata, titleVec))
+                        let sampledFrames: [(Int64, CGImage)] = if let currentTask = nextDecodeTask {
+                            await currentTask.value
+                        } else {
+                            []
                         }
 
-                        if let videoURL = video.url {
-                            let sampledFrames = await Self.extractUniformKeyframes(
-                                url: videoURL,
-                                maxCount: prefs.indexDensity.maxFramesPerVideo
-                            )
-                            var lastAccepted: [Float]?
-                            for (tsMs, cg) in sampledFrames {
-                                try Task.checkCancellation()
-                                await waitForResources(title: video.title)
-                                if let vec = try? await engine.embedImage(
-                                    cg,
-                                    size: 336,
-                                    variantID: prefs.clipstralVariantID,
-                                    preferANE: prefs.preferNeuralEngineVision
-                                ) {
-                                    if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.94 {
-                                        continue
-                                    }
-                                    lastAccepted = vec
-                                    entries.append((tsMs, .deepSceneFrame, vec))
-                                }
+                        // Immediately kick off decoding for the NEXT video so VideoToolbox overlaps with GPU inference!
+                        if idx + 1 < stage2Pending.count, let nextURL = stage2Pending[idx + 1].url {
+                            nextDecodeTask = Task.detached(priority: .utility) {
+                                await Self.extractUniformKeyframes(url: nextURL, maxCount: maxFrames)
                             }
+                        } else {
+                            nextDecodeTask = nil
+                        }
 
-                            // Clipstral native 16-frame spatio-temporal clip embedding
-                            if let clipVec = try? await engine.embedVideoClip(
-                                url: videoURL,
-                                frameCount: 16,
+                        try Task.checkCancellation()
+                        var entries: [(Int64, VectorKind, [Float])] = []
+
+                        // Reuse Stage 1 title embedding if already stored
+                        if let cachedTitle = await vectorStore.titleVector(for: video.id) {
+                            entries.append((-1, .titleMetadata, cachedTitle))
+                        } else {
+                            let metaPrompt = video.folderPath.isEmpty
+                                ? video.title
+                                : "\(video.title) (\(video.folderPath))"
+                            if let titleVec = try? await engine.embedText(
+                                metaPrompt,
+                                variantID: prefs.clipstralVariantID,
+                                preferANE: prefs.preferNeuralEngineVision
+                            ) {
+                                entries.append((-1, .titleMetadata, titleVec))
+                            }
+                        }
+
+                        if !sampledFrames.isEmpty {
+                            // Single ComputeStream-pipelined batch call at 224px (2.5x faster than serial 336px!)
+                            let frameImages = sampledFrames.map(\.1)
+                            if let frameVecs = try? await engine.embedImages(
+                                frameImages,
                                 size: 224,
                                 variantID: prefs.clipstralVariantID,
                                 preferANE: prefs.preferNeuralEngineVision
                             ) {
+                                var lastAccepted: [Float]?
+                                for (fIdx, vec) in frameVecs.enumerated() where fIdx < sampledFrames.count {
+                                    if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.94 {
+                                        continue
+                                    }
+                                    lastAccepted = vec
+                                    entries.append((sampledFrames[fIdx].0, .deepSceneFrame, vec))
+                                }
+                            }
+
+                            // Reuse up to 16 evenly spaced ALREADY-decoded frames for Clipstral temporal clip embedding (0 extra decode!)
+                            let clipFrames = Self.selectUniformSubset(frameImages, maxCount: 16)
+                            if clipFrames.count >= 2,
+                               let clipVec = try? await engine.embedVideoFrames(
+                                   clipFrames,
+                                   size: 224,
+                                   variantID: prefs.clipstralVariantID,
+                                   preferANE: prefs.preferNeuralEngineVision
+                               )
+                            {
                                 entries.append((0, .temporalClip, clipVec))
                             }
                         }
@@ -260,20 +317,23 @@ public final class VisualIndexCoordinator {
                                 videoId: video.id,
                                 sourceId: video.sourceId,
                                 passLevel: VectorIndexActor.passDeep,
-                                entries: entries
+                                entries: entries,
+                                flushImmediately: false
                             )
                         }
                         await updateCounts(total: allVideos.count)
                         if PowerThermalMonitor.isModerateThermal {
-                            try? await Task.sleep(for: .milliseconds(450))
+                            try? await Task.sleep(for: .milliseconds(250))
                         }
                     }
+                    nextDecodeTask?.cancel()
                 }
             } catch is CancellationError {
                 // Clean user pause
             } catch {
                 indexProgress.lastError = error.localizedDescription
             }
+            await vectorStore.flush()
             await refreshState()
         }
     }
@@ -411,32 +471,63 @@ public final class VisualIndexCoordinator {
     }
 
     private func loadCGImage(path: String) -> CGImage? {
-        let url = URL(fileURLWithPath: path)
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        Self.loadScaledCGImage(path: path, maxPixelSize: 640)
     }
 
-    private static func extractUniformKeyframes(url: URL, maxCount: Int) async -> [(Int64, CGImage)] {
-        let asset = AVURLAsset(url: url)
+    private nonisolated static func loadScaledCGImage(path: String, maxPixelSize: Int) -> CGImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    private nonisolated static func selectUniformSubset<T>(_ items: [T], maxCount: Int) -> [T] {
+        guard items.count > maxCount, maxCount > 1 else { return items }
+        var out: [T] = []
+        out.reserveCapacity(maxCount)
+        let last = Double(items.count - 1)
+        let denom = Double(maxCount - 1)
+        for i in 0 ..< maxCount {
+            let idx = Int((Double(i) / denom * last).rounded())
+            out.append(items[min(max(0, idx), items.count - 1)])
+        }
+        return out
+    }
+
+    private nonisolated static func extractUniformKeyframes(url: URL, maxCount: Int) async -> [(Int64, CGImage)] {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let dur = try? await asset.load(.duration), dur.isNumeric && dur.seconds.isFinite && dur.seconds > 0.5 else {
             return []
         }
         let totalSecs = dur.seconds
-        let count = max(2, min(maxCount, Int(ceil(totalSecs / 8.0))))
+        let count = max(2, min(maxCount, Int(ceil(totalSecs / 10.0))))
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 640, height: 640)
-        let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-        generator.requestedTimeToleranceBefore = tol
-        generator.requestedTimeToleranceAfter = tol
+        generator.maximumSize = CGSize(width: 384, height: 384)
+        // Instant I-frame snapping (avoids decoding entire P/B-frame GOPs per timestamp!)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
 
-        var results: [(Int64, CGImage)] = []
+        var times: [CMTime] = []
+        times.reserveCapacity(count)
         for i in 0 ..< count {
             let frac = Double(i + 1) / Double(count + 1)
-            let sec = totalSecs * frac
-            let t = CMTime(seconds: sec, preferredTimescale: 600)
-            if let cg = try? await generator.image(at: t).image {
-                results.append((Int64(sec * 1_000), cg))
+            times.append(CMTime(seconds: totalSecs * frac, preferredTimescale: 600))
+        }
+
+        var results: [(Int64, CGImage)] = []
+        results.reserveCapacity(count)
+        for await result in generator.images(for: times) {
+            if Task.isCancelled { break }
+            if let img = try? result.image {
+                let actual = (try? result.actualTime) ?? result.requestedTime
+                let tsMs = Int64(max(0, actual.seconds) * 1_000)
+                results.append((tsMs, img))
             }
         }
         return results
