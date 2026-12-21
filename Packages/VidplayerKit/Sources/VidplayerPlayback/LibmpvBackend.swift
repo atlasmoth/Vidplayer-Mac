@@ -224,6 +224,19 @@ public final class LibmpvBackend {
         }
     }
 
+    public func setEqualizerPreset(_ preset: EqualizerPreset) {
+        guard preset != .off else {
+            setPropertyString("af", "")
+            return
+        }
+        let freqs = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        let chain = zip(freqs, preset.bandGainsDB)
+            .filter { abs($0.1) > 0.1 }
+            .map { "equalizer=f=\($0.0):t=q:w=1.4:g=\(String(format: "%.1f", $0.1))" }
+            .joined(separator: ",")
+        setPropertyString("af", chain.isEmpty ? "" : "lavfi=[\(chain)]")
+    }
+
     public func addExternalSubtitle(url: URL) {
         command(["sub-add", url.isFileURL ? url.path : url.absoluteString, "select"])
     }

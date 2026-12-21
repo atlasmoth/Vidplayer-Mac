@@ -182,6 +182,12 @@ public final class AdaptivePlaybackController {
         }
     }
 
+    public func setEqualizerPreset(_ preset: EqualizerPreset) {
+        if activeBackend == .libmpv {
+            mpvBackend.setEqualizerPreset(preset)
+        }
+    }
+
     public func setAudioDelayMs(_ delayMs: Int64) {
         if activeBackend == .libmpv {
             mpvBackend.setAudioDelayMs(delayMs)
