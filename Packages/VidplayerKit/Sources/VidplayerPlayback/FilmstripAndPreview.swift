@@ -62,35 +62,72 @@ public struct FilmstripFrame: Identifiable, @unchecked Sendable {
     public let isCenter: Bool
 }
 
+private final class SendableImageGeneratorBox: @unchecked Sendable {
+    let generator: AVAssetImageGenerator
+    init(url: URL) {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 448, height: 252)
+        gen.requestedTimeToleranceBefore = .positiveInfinity
+        gen.requestedTimeToleranceAfter = .positiveInfinity
+        self.generator = gen
+    }
+
+    func image(at time: CMTime) async -> CGImage? {
+        try? await generator.image(at: time).image
+    }
+}
+
 public actor FilmstripService {
     private var currentURL: URL?
+    private var generatorBox: SendableImageGeneratorBox?
+    private var frameCache: [Int64: CGImage] = [:]
+    private var lruOrder: [Int64] = []
+    private let maxCachedFrames = 80
 
     public init() {}
 
     public func bind(url: URL) {
+        if currentURL == url { return }
         currentURL = url
+        frameCache.removeAll(keepingCapacity: true)
+        lruOrder.removeAll(keepingCapacity: true)
+        guard url.isFileURL else {
+            generatorBox = nil
+            return
+        }
+        generatorBox = SendableImageGeneratorBox(url: url)
+    }
+
+    public func previewFrame(atMs positionMs: Int64) async -> CGImage? {
+        guard let box = generatorBox else { return nil }
+        let clampedMs = max(0, positionMs)
+        let bucket = clampedMs / 500
+        if let hit = frameCache[bucket] {
+            return hit
+        }
+        let t = CMTime(value: clampedMs, timescale: 1_000)
+        guard let img = await box.image(at: t) else { return nil }
+        frameCache[bucket] = img
+        lruOrder.append(bucket)
+        if lruOrder.count > maxCachedFrames {
+            let evicted = lruOrder.removeFirst()
+            frameCache.removeValue(forKey: evicted)
+        }
+        return img
+    }
+
+    public func clear() {
+        currentURL = nil
+        generatorBox = nil
+        frameCache.removeAll()
+        lruOrder.removeAll()
     }
 
     public func generateStrip(centerMs: Int64, durationMs: Int64) async -> [FilmstripFrame] {
-        guard let url = currentURL, durationMs > 0 else { return [] }
-        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 240, height: 135)
-        let tol = CMTime(seconds: 0.4, preferredTimescale: 600)
-        gen.requestedTimeToleranceBefore = tol
-        gen.requestedTimeToleranceAfter = tol
-
-        let span = max(1_500, min(durationMs / 14, 10_000))
-        let offsets: [Int64] = [-2 * span, -span, 0, span, 2 * span]
-        var frames: [FilmstripFrame] = []
-
-        for (idx, offset) in offsets.enumerated() {
-            let pos = min(max(0, centerMs + offset), durationMs)
-            let t = CMTime(value: pos, timescale: 1_000)
-            let img = try? await gen.image(at: t).image
-            frames.append(FilmstripFrame(id: idx, positionMs: pos, image: img, isCenter: idx == 2))
-        }
-        return frames
+        guard let img = await previewFrame(atMs: centerMs) else { return [] }
+        return [FilmstripFrame(id: 0, positionMs: centerMs, image: img, isCenter: true)]
     }
 }
 
