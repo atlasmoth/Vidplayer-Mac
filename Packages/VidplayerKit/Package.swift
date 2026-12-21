@@ -18,6 +18,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/harshav167/clipstral-coreai.git", branch: "main"),
         .package(url: "https://github.com/mpvkit/MPVKit.git", from: "1.1.1"),
+        .package(path: "../VidplayerPhonon"),
     ],
     targets: [
         .target(
@@ -81,10 +82,12 @@ let package = Package(
                 "VidplayerData",
                 "VidplayerPlatform",
                 .product(name: "MistralMultimodalEmbed", package: "clipstral-coreai"),
+                .product(name: "VidplayerPhonon", package: "VidplayerPhonon"),
             ],
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [
                 .linkedFramework("CoreAI"),
+                .linkedFramework("CoreML"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("MediaIntelligence"),
                 .linkedFramework("Speech"),
