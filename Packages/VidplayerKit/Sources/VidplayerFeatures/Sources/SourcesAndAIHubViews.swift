@@ -410,7 +410,7 @@ public struct SmartAIHubSheetView: View {
                             }
                         }
 
-                        Toggle("Run deep scene + 16-frame clip pass only while plugged in", isOn: $pluggedInOnly)
+                        Toggle("Auto-index new videos only while plugged in", isOn: $pluggedInOnly)
                             .font(.callout)
                             .onChange(of: pluggedInOnly) { _, newValue in
                                 Task {

@@ -136,7 +136,7 @@ public struct VidplayerSettingsView: View {
                 }
             }
 
-            Toggle("Deep scene + 16-frame clip indexing only on AC power", isOn: Binding(
+            Toggle("Auto-index new videos only on AC power", isOn: Binding(
                 get: { prefs.indexStage2PluggedInOnly },
                 set: { val in update { $0.indexStage2PluggedInOnly = val } }
             ))
