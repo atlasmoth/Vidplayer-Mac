@@ -161,6 +161,11 @@ public final class LibmpvBackend {
         return txt?.isEmpty == true ? nil : txt
     }
 
+    public var currentSecondarySubtitleText: String? {
+        let txt = getPropertyString("secondary-sub-text")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return txt?.isEmpty == true ? nil : txt
+    }
+
     public func fetchTracks() -> (audio: [AudioTrackOption], subtitles: [SubtitleTrackOption], subtitlesDisabled: Bool) {
         guard let jsonStr = getPropertyString("track-list"),
               let data = jsonStr.data(using: .utf8),
@@ -222,6 +227,136 @@ public final class LibmpvBackend {
         } else {
             setPropertyString("sid", "no")
         }
+    }
+
+    public func selectSecondarySubtitleTrack(_ option: SubtitleTrackOption?) {
+        if let option {
+            setPropertyString("secondary-sid", "\(option.trackNumber)")
+        } else {
+            setPropertyString("secondary-sid", "no")
+        }
+    }
+
+    public func setAudioOutputDevice(uid: String?) {
+        if let uid, !uid.isEmpty {
+            setPropertyString("audio-device", "coreaudio/\(uid)")
+        } else {
+            setPropertyString("audio-device", "auto")
+        }
+    }
+
+    public func setDeinterlace(_ enabled: Bool) {
+        setPropertyFlag("deinterlace", enabled)
+    }
+
+    public func setAspectCrop(_ mode: AspectCropMode) {
+        switch mode {
+        case .none:
+            setPropertyString("vf", "")
+            setPropertyString("video-aspect-override", "-1")
+            setPropertyDouble("panscan", 0)
+        case .auto:
+            setPropertyString("video-aspect-override", "-1")
+            setPropertyDouble("panscan", 0)
+            setPropertyString("vf", "lavfi=[cropdetect=24:16:0]")
+        case .widescreen21x9:
+            setPropertyString("vf", "")
+            setPropertyString("video-aspect-override", "2.39")
+            setPropertyDouble("panscan", 1.0)
+        case .widescreen16x9:
+            setPropertyString("vf", "")
+            setPropertyString("video-aspect-override", "1.777")
+            setPropertyDouble("panscan", 1.0)
+        case .classic4x3:
+            setPropertyString("vf", "")
+            setPropertyString("video-aspect-override", "1.333")
+            setPropertyDouble("panscan", 0)
+        }
+    }
+
+    public func applyGlslShader(preset: GlslShaderPreset, customURL: URL?) {
+        switch preset {
+        case .none:
+            setPropertyString("glsl-shaders", "")
+        case .custom:
+            setPropertyString("glsl-shaders", customURL?.path ?? "")
+        case .crispSharpen, .anime4kLite, .cinemaWarm:
+            if let path = Self.materializeBuiltinShader(preset) {
+                setPropertyString("glsl-shaders", path)
+            }
+        }
+    }
+
+    public func inspectMediaStats() -> MediaStatsSnapshot {
+        let w = Int(getPropertyDouble("video-params/w"))
+        let h = Int(getPropertyDouble("video-params/h"))
+        return MediaStatsSnapshot(
+            backend: .libmpv,
+            videoCodec: (getPropertyString("video-codec") ?? "Unknown").uppercased(),
+            resolution: (w > 0 && h > 0) ? "\(w) × \(h)" : "—",
+            fps: getPropertyDouble("estimated-vf-fps"),
+            bitrateKbps: Int(getPropertyDouble("video-bitrate") / 1_000.0),
+            colorSpace: (getPropertyString("video-params/primaries") ?? "SDR").uppercased(),
+            hwDecoder: getPropertyString("hwdec-current") ?? "Software",
+            droppedFrames: Int(getPropertyDouble("frame-drop-count")),
+            audioCodec: (getPropertyString("audio-codec-name") ?? "Unknown").uppercased(),
+            audioChannels: max(1, Int(getPropertyDouble("audio-params/channel-count")))
+        )
+    }
+
+    private static func materializeBuiltinShader(_ preset: GlslShaderPreset) -> String? {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("Vidplayer/Shaders", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let (fileName, glsl): (String, String) = switch preset {
+        case .crispSharpen:
+            ("cas_sharpen.glsl", """
+            //!HOOK MAIN
+            //!BIND HOOKED
+            vec4 hook() {
+                vec4 c = HOOKED_texOff(0);
+                vec4 n = HOOKED_texOff(vec2(0, -1));
+                vec4 s = HOOKED_texOff(vec2(0, 1));
+                vec4 e = HOOKED_texOff(vec2(1, 0));
+                vec4 w = HOOKED_texOff(vec2(-1, 0));
+                vec4 blur = (n + s + e + w) * 0.25;
+                return clamp(c + (c - blur) * 0.42, 0.0, 1.0);
+            }
+            """)
+        case .anime4kLite:
+            ("anime4k_lite.glsl", """
+            //!HOOK MAIN
+            //!BIND HOOKED
+            vec4 hook() {
+                vec4 c = HOOKED_texOff(0);
+                vec4 avg = (HOOKED_texOff(vec2(-1, -1)) + HOOKED_texOff(vec2(1, -1))
+                          + HOOKED_texOff(vec2(-1, 1)) + HOOKED_texOff(vec2(1, 1))) * 0.25;
+                vec4 edge = c - avg;
+                return clamp(c + edge * 0.65, 0.0, 1.0);
+            }
+            """)
+        case .cinemaWarm:
+            ("cinema_filmic.glsl", """
+            //!HOOK MAIN
+            //!BIND HOOKED
+            vec4 hook() {
+                vec4 c = HOOKED_texOff(0);
+                vec3 rgb = pow(max(c.rgb, vec3(0.0)), vec3(1.04));
+                rgb = mix(vec3(dot(rgb, vec3(0.299, 0.587, 0.114))), rgb, 1.08);
+                rgb.r *= 1.02;
+                rgb.b *= 0.98;
+                return vec4(clamp(rgb, 0.0, 1.0), c.a);
+            }
+            """)
+        default:
+            ("", "")
+        }
+        guard !fileName.isEmpty else { return nil }
+        let outURL = dir.appendingPathComponent(fileName)
+        try? glsl.write(to: outURL, atomically: true, encoding: .utf8)
+        return outURL.path
     }
 
     public func setEqualizerPreset(_ preset: EqualizerPreset) {
