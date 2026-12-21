@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import AppKit
 import CoreImage
 import Foundation
@@ -8,29 +9,78 @@ import VidplayerDesignSystem
 import VidplayerModels
 
 @MainActor
-public final class AVFoundationBackend {
+public final class AVFoundationBackend: NSObject, AVPictureInPictureControllerDelegate {
     public let player = AVPlayer()
     private var videoOutput: AVPlayerItemVideoOutput?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var endObserver: NSObjectProtocol?
     private var currentURL: URL?
     private var externalSubtitleURLs: [URL] = []
-    private var activeExternalSubCues: [SubtitleCue] = []
+    public private(set) var activeExternalSubCues: [SubtitleCue] = []
     private var activeExternalSubURL: URL?
+    private var secondaryExternalSubCues: [SubtitleCue] = []
+    private var secondaryExternalSubURL: URL?
 
+    private var pipController: AVPictureInPictureController?
+    public private(set) var isPiPActive = false
+    public var onPiPStateChanged: ((Bool) -> Void)?
     public var onPlaybackEnded: (() -> Void)?
 
-    public init() {
+    public override init() {
+        super.init()
         player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .pause
+        player.allowsExternalPlayback = true
+    }
+
+    public func attachPlayerLayer(_ layer: AVPlayerLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        if pipController?.playerLayer !== layer {
+            let ctrl = AVPictureInPictureController(playerLayer: layer)
+            ctrl?.delegate = self
+            pipController = ctrl
+        }
+    }
+
+    public var isPiPSupported: Bool {
+        AVPictureInPictureController.isPictureInPictureSupported() && pipController != nil
+    }
+
+    public func togglePiP() {
+        guard let pip = pipController else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        }
+    }
+
+    nonisolated public func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isPiPActive = true
+            self.onPiPStateChanged?(true)
+        }
+    }
+
+    nonisolated public func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isPiPActive = false
+            self.onPiPStateChanged?(false)
+        }
+    }
+
+    public func setAudioOutputDevice(uid: String?) {
+        player.audioOutputDeviceUniqueID = uid
     }
 
     public func load(url: URL, startMs: Int64, rate: Double, volume: Float, muted: Bool) async {
         teardownItemObservers()
         currentURL = url
-        externalSubtitleURLs = SubtitleParser.discoverSidecars(for: url)
+        externalSubtitleURLs = url.isFileURL ? SubtitleParser.discoverSidecars(for: url) : []
         activeExternalSubCues = []
         activeExternalSubURL = nil
+        secondaryExternalSubCues = []
+        secondaryExternalSubURL = nil
 
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
@@ -237,6 +287,76 @@ public final class AVFoundationBackend {
         return SubtitleParser.activeCue(in: activeExternalSubCues, atMs: positionMs - delayMs)?.text
     }
 
+    public func selectSecondarySubtitleTrack(_ option: SubtitleTrackOption?) {
+        guard let option, option.isExternal,
+              let urlStr = option.externalURLString,
+              let subURL = URL(string: urlStr)
+        else {
+            secondaryExternalSubURL = nil
+            secondaryExternalSubCues = []
+            return
+        }
+        secondaryExternalSubURL = subURL
+        secondaryExternalSubCues = SubtitleParser.parse(url: subURL)
+    }
+
+    public func currentSecondarySubtitleText(delayMs: Int64) -> String? {
+        guard !secondaryExternalSubCues.isEmpty else { return nil }
+        return SubtitleParser.activeCue(in: secondaryExternalSubCues, atMs: positionMs - delayMs)?.text
+    }
+
+    public func inspectMediaStats() async -> MediaStatsSnapshot {
+        guard let item = player.currentItem else { return MediaStatsSnapshot(backend: .avFoundation) }
+        var stats = MediaStatsSnapshot(backend: .avFoundation, hwDecoder: "VideoToolbox (Native)")
+        let asset = item.asset
+        if let vTracks = try? await asset.loadTracks(withMediaType: .video), let vt = vTracks.first {
+            if let natural = try? await vt.load(.naturalSize),
+               let tf = try? await vt.load(.preferredTransform)
+            {
+                let sz = natural.applying(tf)
+                stats.resolution = "\(Int(abs(sz.width).rounded())) × \(Int(abs(sz.height).rounded()))"
+            }
+            if let fps = try? await vt.load(.nominalFrameRate) {
+                stats.fps = Double(fps)
+            }
+            if let br = try? await vt.load(.estimatedDataRate) {
+                stats.bitrateKbps = Int(br / 1_000)
+            }
+            let chars = (try? await vt.load(.mediaCharacteristics)) ?? []
+            stats.colorSpace = chars.contains(.containsHDRVideo) ? "HDR / EDR" : "Rec.709 SDR"
+            if let descs = try? await vt.load(.formatDescriptions), let first = descs.first {
+                let code = CMFormatDescriptionGetMediaSubType(first)
+                stats.videoCodec = Self.fourCCString(code)
+            }
+        }
+        if let aTracks = try? await asset.loadTracks(withMediaType: .audio), let at = aTracks.first {
+            if let descs = try? await at.load(.formatDescriptions), let first = descs.first {
+                let code = CMFormatDescriptionGetMediaSubType(first)
+                stats.audioCodec = Self.fourCCString(code)
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee {
+                    stats.audioChannels = Int(asbd.mChannelsPerFrame)
+                }
+            }
+        }
+        return stats
+    }
+
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        switch code {
+        case kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha: "HEVC (H.265)"
+        case kCMVideoCodecType_H264: "H.264 / AVC"
+        case kCMVideoCodecType_AV1: "AV1"
+        case kCMVideoCodecType_VP9: "VP9"
+        case kAudioFormatMPEG4AAC: "AAC"
+        case kAudioFormatAC3: "Dolby Digital (AC-3)"
+        case kAudioFormatEnhancedAC3: "Dolby Digital+ (E-AC-3)"
+        case kAudioFormatFLAC: "FLAC"
+        case kAudioFormatOpus: "Opus"
+        default:
+            String(format: "%c%c%c%c", (code >> 24) & 0xff, (code >> 16) & 0xff, (code >> 8) & 0xff, code & 0xff)
+        }
+    }
+
     public func sampleAmbientGlow() -> AmbientGlowPalette? {
         guard let output = videoOutput else { return nil }
         let t = player.currentTime()
@@ -298,16 +418,19 @@ public final class AVFoundationBackend {
 public struct AVPlayerSurfaceView: NSViewRepresentable {
     public let player: AVPlayer
     public let resizeMode: ResizeMode
+    public var onLayerReady: ((AVPlayerLayer) -> Void)?
 
-    public init(player: AVPlayer, resizeMode: ResizeMode) {
+    public init(player: AVPlayer, resizeMode: ResizeMode, onLayerReady: ((AVPlayerLayer) -> Void)? = nil) {
         self.player = player
         self.resizeMode = resizeMode
+        self.onLayerReady = onLayerReady
     }
 
     public func makeNSView(context: Context) -> PlayerLayerNSView {
         let view = PlayerLayerNSView()
         view.playerLayer.player = player
         view.playerLayer.videoGravity = gravity(for: resizeMode)
+        onLayerReady?(view.playerLayer)
         return view
     }
 
@@ -316,6 +439,7 @@ public struct AVPlayerSurfaceView: NSViewRepresentable {
             nsView.playerLayer.player = player
         }
         nsView.playerLayer.videoGravity = gravity(for: resizeMode)
+        onLayerReady?(nsView.playerLayer)
     }
 
     private func gravity(for mode: ResizeMode) -> AVLayerVideoGravity {
@@ -343,5 +467,26 @@ public struct AVPlayerSurfaceView: NSViewRepresentable {
             super.layout()
             playerLayer.frame = bounds
         }
+    }
+}
+
+public struct AirPlayRoutePickerView: NSViewRepresentable {
+    public let player: AVPlayer
+
+    public init(player: AVPlayer) {
+        self.player = player
+    }
+
+    public func makeNSView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.player = player
+        view.isRoutePickerButtonBordered = false
+        view.setRoutePickerButtonColor(.white, for: .normal)
+        view.setRoutePickerButtonColor(NSColor(red: 1.0, green: 0.718, blue: 0.518, alpha: 1.0), for: .active)
+        return view
+    }
+
+    public func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        nsView.player = player
     }
 }
