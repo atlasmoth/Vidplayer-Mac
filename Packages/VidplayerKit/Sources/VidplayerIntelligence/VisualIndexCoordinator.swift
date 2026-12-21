@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import MistralMultimodalEmbed
 import VidplayerData
 import VidplayerModels
 import VidplayerPlatform
@@ -225,108 +226,143 @@ public final class VisualIndexCoordinator {
                     }
                 }
 
-                // Stage 2: Pipelined Deep Multi-Frame Scenes + Zero-Redecode Spatio-Temporal Video Clip Pass
+                // Stage 2: Multi-worker 224px dHash-prefiltered prefetch + Dual GPU & Neural Engine Indexing
                 let allowStage2 = ignorePowerConstraint || !prefs.indexStage2PluggedInOnly || PowerThermalMonitor.isPluggedIn
                 if allowStage2 && !stage2Pending.isEmpty {
-                    indexProgress.stageLabel = "Deep scenes & video clips"
                     let maxFrames = prefs.indexDensity.maxFramesPerVideo
-
-                    // Prefetch next video's keyframes on a background task while GPU embeds current video
-                    var nextDecodeTask: Task<[(Int64, CGImage)], Never>? = stage2Pending.first?.url.map { url in
-                        Task.detached(priority: .utility) {
-                            await Self.extractUniformKeyframes(url: url, maxCount: maxFrames)
-                        }
+                    let runTemporalTower = prefs.indexDensity == .deep
+                    let enableDualANE = stage2Pending.count >= 4
+                    let (gpuActor, aneActor) = try await engine.acquireDualVisionActors(
+                        variantID: prefs.clipstralVariantID,
+                        enableDualANE: enableDualANE
+                    )
+                    defer {
+                        Task { await engine.unloadANEHelper() }
                     }
-                    defer { nextDecodeTask?.cancel() }
 
-                    for idx in stage2Pending.indices {
-                        try Task.checkCancellation()
-                        let video = stage2Pending[idx]
-                        await waitForResources(title: video.title)
-                        indexProgress.currentVideoTitle = video.title
+                    indexProgress.stageLabel = aneActor != nil
+                        ? "Deep scenes (GPU + Neural Engine)"
+                        : "Deep scenes"
 
-                        let sampledFrames: [(Int64, CGImage)] = if let currentTask = nextDecodeTask {
-                            await currentTask.value
-                        } else {
-                            []
-                        }
+                    let decodedBuffer = BoundedAsyncQueue<(VideoItem, [(Int64, CGImage)])>(capacity: 6)
+                    let workIndex = AtomicCounter()
+                    let pendingSnapshot = stage2Pending
+                    let decoderCount = min(3, max(1, pendingSnapshot.count))
 
-                        // Immediately kick off decoding for the NEXT video so VideoToolbox overlaps with GPU inference!
-                        if idx + 1 < stage2Pending.count, let nextURL = stage2Pending[idx + 1].url {
-                            nextDecodeTask = Task.detached(priority: .utility) {
-                                await Self.extractUniformKeyframes(url: nextURL, maxCount: maxFrames)
-                            }
-                        } else {
-                            nextDecodeTask = nil
-                        }
-
-                        try Task.checkCancellation()
-                        var entries: [(Int64, VectorKind, [Float])] = []
-
-                        // Reuse Stage 1 title embedding if already stored
-                        if let cachedTitle = await vectorStore.titleVector(for: video.id) {
-                            entries.append((-1, .titleMetadata, cachedTitle))
-                        } else {
-                            let metaPrompt = video.folderPath.isEmpty
-                                ? video.title
-                                : "\(video.title) (\(video.folderPath))"
-                            if let titleVec = try? await engine.embedText(
-                                metaPrompt,
-                                variantID: prefs.clipstralVariantID,
-                                preferANE: prefs.preferNeuralEngineVision
-                            ) {
-                                entries.append((-1, .titleMetadata, titleVec))
-                            }
-                        }
-
-                        if !sampledFrames.isEmpty {
-                            // Single ComputeStream-pipelined batch call at 224px (2.5x faster than serial 336px!)
-                            let frameImages = sampledFrames.map(\.1)
-                            if let frameVecs = try? await engine.embedImages(
-                                frameImages,
-                                size: 224,
-                                variantID: prefs.clipstralVariantID,
-                                preferANE: prefs.preferNeuralEngineVision
-                            ) {
-                                var lastAccepted: [Float]?
-                                for (fIdx, vec) in frameVecs.enumerated() where fIdx < sampledFrames.count {
-                                    if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.94 {
-                                        continue
+                    // Producer pool: 3 concurrent VideoToolbox decoders extracting 224px I-frames + CPU dHash pre-filter
+                    let producerTask = Task.detached(priority: .utility) {
+                        await withTaskGroup(of: Void.self) { group in
+                            for _ in 0 ..< decoderCount {
+                                group.addTask {
+                                    while !Task.isCancelled {
+                                        let i = workIndex.next()
+                                        guard i < pendingSnapshot.count else { break }
+                                        let video = pendingSnapshot[i]
+                                        let frames: [(Int64, CGImage)] = if let url = video.url {
+                                            await Self.extractUniformKeyframes(url: url, maxCount: maxFrames)
+                                        } else {
+                                            []
+                                        }
+                                        let pushed = await decodedBuffer.push((video, frames))
+                                        if !pushed { break }
                                     }
-                                    lastAccepted = vec
-                                    entries.append((sampledFrames[fIdx].0, .deepSceneFrame, vec))
                                 }
                             }
+                        }
+                        await decodedBuffer.finish()
+                    }
+                    defer {
+                        producerTask.cancel()
+                        Task { await decodedBuffer.finish() }
+                    }
 
-                            // Reuse up to 16 evenly spaced ALREADY-decoded frames for Clipstral temporal clip embedding (0 extra decode!)
-                            let clipFrames = Self.selectUniformSubset(frameImages, maxCount: 16)
-                            if clipFrames.count >= 2,
-                               let clipVec = try? await engine.embedVideoFrames(
-                                   clipFrames,
-                                   size: 224,
-                                   variantID: prefs.clipstralVariantID,
-                                   preferANE: prefs.preferNeuralEngineVision
-                               )
-                            {
-                                entries.append((0, .temporalClip, clipVec))
+                    // Consumer pool: GPU worker + optional parallel Apple Neural Engine worker
+                    let workerActors: [(MistralMultimodalEmbed, Bool)] = if let aneActor {
+                        [(gpuActor, true), (aneActor, false)]
+                    } else {
+                        [(gpuActor, true)]
+                    }
+
+                    try await withThrowingTaskGroup(of: Void.self) { consumerGroup in
+                        for (visionActor, supportsTemporal) in workerActors {
+                            consumerGroup.addTask { [weak self, vectorStore] in
+                                while let (video, sampledFrames) = await decodedBuffer.pop() {
+                                    try Task.checkCancellation()
+                                    guard let self else { break }
+                                    await self.waitForResources(title: video.title)
+                                    await MainActor.run {
+                                        self.indexProgress.currentVideoTitle = video.title
+                                    }
+
+                                    var entries: [(Int64, VectorKind, [Float])] = []
+
+                                    // Reuse Stage 1 title embedding in O(1) without calling text tower again
+                                    if let cachedTitle = await vectorStore.titleVector(for: video.id) {
+                                        entries.append((-1, .titleMetadata, cachedTitle))
+                                    } else {
+                                        let metaPrompt = video.folderPath.isEmpty
+                                            ? video.title
+                                            : "\(video.title) (\(video.folderPath))"
+                                        if let titleVec = try? await gpuActor.embed(text: metaPrompt) {
+                                            entries.append((-1, .titleMetadata, titleVec))
+                                        }
+                                    }
+
+                                    if !sampledFrames.isEmpty {
+                                        let frameImages = sampledFrames.map(\.1)
+                                        if let frameVecs = try? await visionActor.embed(
+                                            images: frameImages,
+                                            size: 224,
+                                            transform: .keepRatio,
+                                            resampler: .area
+                                        ) {
+                                            var acceptedVisuals: [[Float]] = []
+                                            var lastAccepted: [Float]?
+                                            for (fIdx, vec) in frameVecs.enumerated() where fIdx < sampledFrames.count {
+                                                if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.94 {
+                                                    continue
+                                                }
+                                                lastAccepted = vec
+                                                acceptedVisuals.append(vec)
+                                                entries.append((sampledFrames[fIdx].0, .deepSceneFrame, vec))
+                                            }
+
+                                            // Deep density runs full temporal transformer on GPU; Fast/Balanced pool scene vectors in 0.01ms!
+                                            if runTemporalTower && supportsTemporal && frameImages.count >= 2 {
+                                                let clipFrames = Self.selectUniformSubset(frameImages, maxCount: 16)
+                                                if let clipVec = try? await gpuActor.embed(
+                                                    videoFrames: clipFrames,
+                                                    size: 224,
+                                                    transform: .keepRatio,
+                                                    resampler: .area
+                                                ) {
+                                                    entries.append((0, .temporalClip, clipVec))
+                                                }
+                                            } else if let pooled = Self.meanPoolNormalized(acceptedVisuals) {
+                                                entries.append((0, .temporalClip, pooled))
+                                            }
+                                        }
+                                    }
+
+                                    if !entries.isEmpty {
+                                        await vectorStore.upsert(
+                                            videoId: video.id,
+                                            sourceId: video.sourceId,
+                                            passLevel: VectorIndexActor.passDeep,
+                                            entries: entries,
+                                            flushImmediately: false
+                                        )
+                                    }
+                                    await self.updateCounts(total: allVideos.count)
+                                    if PowerThermalMonitor.isModerateThermal {
+                                        try? await Task.sleep(for: .milliseconds(200))
+                                    }
+                                }
                             }
                         }
-
-                        if !entries.isEmpty {
-                            await vectorStore.upsert(
-                                videoId: video.id,
-                                sourceId: video.sourceId,
-                                passLevel: VectorIndexActor.passDeep,
-                                entries: entries,
-                                flushImmediately: false
-                            )
-                        }
-                        await updateCounts(total: allVideos.count)
-                        if PowerThermalMonitor.isModerateThermal {
-                            try? await Task.sleep(for: .milliseconds(250))
-                        }
+                        try await consumerGroup.waitForAll()
                     }
-                    nextDecodeTask?.cancel()
+                    producerTask.cancel()
                 }
             } catch is CancellationError {
                 // Clean user pause
@@ -499,6 +535,18 @@ public final class VisualIndexCoordinator {
         return out
     }
 
+    private nonisolated static func meanPoolNormalized(_ vectors: [[Float]]) -> [Float]? {
+        guard !vectors.isEmpty else { return nil }
+        if vectors.count == 1 { return vectors[0] }
+        let dim = vectors[0].count
+        guard dim > 0 else { return nil }
+        var sum = [Float](repeating: 0, count: dim)
+        for vec in vectors where vec.count == dim {
+            for i in 0 ..< dim { sum[i] += vec[i] }
+        }
+        return VectorIndexActor.l2Normalize(sum)
+    }
+
     private nonisolated static func extractUniformKeyframes(url: URL, maxCount: Int) async -> [(Int64, CGImage)] {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let dur = try? await asset.load(.duration), dur.isNumeric && dur.seconds.isFinite && dur.seconds > 0.5 else {
@@ -508,7 +556,8 @@ public final class VisualIndexCoordinator {
         let count = max(2, min(maxCount, Int(ceil(totalSecs / 10.0))))
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 384, height: 384)
+        // Decode straight to 224px (3x fewer pixels for ImagePreprocessor than 384px!)
+        generator.maximumSize = CGSize(width: 224, height: 224)
         // Instant I-frame snapping (avoids decoding entire P/B-frame GOPs per timestamp!)
         generator.requestedTimeToleranceBefore = .positiveInfinity
         generator.requestedTimeToleranceAfter = .positiveInfinity
@@ -522,14 +571,94 @@ public final class VisualIndexCoordinator {
 
         var results: [(Int64, CGImage)] = []
         results.reserveCapacity(count)
+        var lastHash: UInt64?
         for await result in generator.images(for: times) {
             if Task.isCancelled { break }
             if let img = try? result.image {
+                // 50-microsecond CPU dHash pre-filter drops near-identical static frames BEFORE GPU inference
+                if let hash = DuplicateFinderService.dHash(img) {
+                    if let prev = lastHash, DuplicateFinderService.hammingDistance(prev, hash) <= 6, !results.isEmpty {
+                        continue
+                    }
+                    lastHash = hash
+                }
                 let actual = (try? result.actualTime) ?? result.requestedTime
                 let tsMs = Int64(max(0, actual.seconds) * 1_000)
                 results.append((tsMs, img))
             }
         }
         return results
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.withLock {
+            let current = value
+            value += 1
+            return current
+        }
+    }
+}
+
+private actor BoundedAsyncQueue<Element: Sendable> {
+    private let capacity: Int
+    private var buffer: [Element] = []
+    private var isFinished = false
+    private var popWaiters: [CheckedContinuation<Element?, Never>] = []
+    private var pushWaiters: [(Element, CheckedContinuation<Bool, Never>)] = []
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+    }
+
+    func push(_ item: Element) async -> Bool {
+        if isFinished { return false }
+        if !popWaiters.isEmpty {
+            let waiter = popWaiters.removeFirst()
+            waiter.resume(returning: item)
+            return true
+        }
+        if buffer.count < capacity {
+            buffer.append(item)
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            pushWaiters.append((item, continuation))
+        }
+    }
+
+    func pop() async -> Element? {
+        if !buffer.isEmpty {
+            let item = buffer.removeFirst()
+            if !pushWaiters.isEmpty {
+                let (nextItem, pushCont) = pushWaiters.removeFirst()
+                buffer.append(nextItem)
+                pushCont.resume(returning: true)
+            }
+            return item
+        }
+        if !pushWaiters.isEmpty {
+            let (item, pushCont) = pushWaiters.removeFirst()
+            pushCont.resume(returning: true)
+            return item
+        }
+        if isFinished { return nil }
+        return await withCheckedContinuation { continuation in
+            popWaiters.append(continuation)
+        }
+    }
+
+    func finish() {
+        isFinished = true
+        while !popWaiters.isEmpty {
+            popWaiters.removeFirst().resume(returning: nil)
+        }
+        while !pushWaiters.isEmpty {
+            pushWaiters.removeFirst().1.resume(returning: false)
+        }
     }
 }

@@ -11,6 +11,7 @@ public actor ClipstralEngine {
     private var loadedModel: MistralMultimodalEmbed?
     private var loadedVariantID: String?
     private var loadedUseANE: Bool = false
+    private var loadedANEHelper: MistralMultimodalEmbed?
 
     public init(appSupportSubfolder: String = "Vidplayer") {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -184,6 +185,7 @@ public actor ClipstralEngine {
 
     public func deleteAllModels() {
         loadedModel = nil
+        loadedANEHelper = nil
         loadedVariantID = nil
         try? FileManager.default.removeItem(at: bundleRoot)
         try? FileManager.default.createDirectory(at: bundleRoot, withIntermediateDirectories: true)
@@ -191,7 +193,44 @@ public actor ClipstralEngine {
 
     public func unload() {
         loadedModel = nil
+        loadedANEHelper = nil
         loadedVariantID = nil
+    }
+
+    public func unloadANEHelper() {
+        loadedANEHelper = nil
+    }
+
+    /// Returns independent GPU and optional Apple Neural Engine `MistralMultimodalEmbed` actors
+    /// so batch indexing can saturate both hardware engines concurrently with zero actor contention.
+    public func acquireDualVisionActors(
+        variantID: String = defaultVariantID,
+        enableDualANE: Bool
+    ) async throws -> (gpu: MistralMultimodalEmbed, ane: MistralMultimodalEmbed?) {
+        let gpuModel = try await ensureLoaded(variantID: variantID, preferANE: false)
+        guard enableDualANE && isANEVisionReady() else {
+            return (gpuModel, nil)
+        }
+        if let existing = loadedANEHelper {
+            return (gpuModel, existing)
+        }
+        let anePlacement = ClipstralPlacement(
+            text: .gpu,
+            vision: .neuralEngine,
+            temporal: .gpu,
+            textVariantID: variantID,
+            visionVariantID: "ane-fp16",
+            temporalVariantID: variantID
+        )
+        let helper = try? await MistralMultimodalEmbed(
+            bundleURL: bundleRoot,
+            variant: variantID,
+            placement: anePlacement,
+            loadVision: true,
+            loadTemporal: false
+        )
+        loadedANEHelper = helper
+        return (gpuModel, helper)
     }
 
     public func embedText(_ text: String, variantID: String = defaultVariantID, preferANE: Bool = false) async throws -> [Float] {
