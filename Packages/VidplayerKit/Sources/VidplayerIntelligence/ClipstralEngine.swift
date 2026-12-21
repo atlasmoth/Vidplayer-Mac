@@ -23,20 +23,57 @@ public actor ClipstralEngine {
         self.bundleRoot = dir
     }
 
-    public func isVariantReady(_ variantID: String = defaultVariantID) -> Bool {
-        let fm = FileManager.default
-        let required = [
+    public static let aimodelInnerFiles: [String] = [
+        "main.hash",
+        "main.mlirb",
+        "metadata.json",
+    ]
+
+    public static func remoteFilePaths(
+        variantID: String = defaultVariantID,
+        includeANEVision: Bool = false
+    ) -> [String] {
+        var files: [String] = [
             "manifest.json",
             "tokenizer.json",
+        ]
+        var assets = [
             "\(variantID)/text.aimodel",
             "\(variantID)/vision.aimodel",
             "\(variantID)/temporal.aimodel",
         ]
-        return required.allSatisfy { fm.fileExists(atPath: bundleRoot.appendingPathComponent($0).path) }
+        if includeANEVision {
+            assets.append("ane-fp16/vision.aimodel")
+        }
+        for asset in assets {
+            for inner in aimodelInnerFiles {
+                files.append("\(asset)/\(inner)")
+            }
+        }
+        return files
+    }
+
+    public func isVariantReady(_ variantID: String = defaultVariantID) -> Bool {
+        let fm = FileManager.default
+        let required = Self.remoteFilePaths(variantID: variantID, includeANEVision: false)
+        return required.allSatisfy { rel in
+            let path = bundleRoot.appendingPathComponent(rel).path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return false }
+            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+            return size > 0
+        }
     }
 
     public func isANEVisionReady() -> Bool {
-        FileManager.default.fileExists(atPath: bundleRoot.appendingPathComponent("ane-fp16/vision.aimodel").path)
+        let fm = FileManager.default
+        return Self.aimodelInnerFiles.allSatisfy { inner in
+            let path = bundleRoot.appendingPathComponent("ane-fp16/vision.aimodel/\(inner)").path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return false }
+            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+            return size > 0
+        }
     }
 
     public func downloadVariant(
@@ -44,24 +81,16 @@ public actor ClipstralEngine {
         includeANEVision: Bool = false,
         onProgress: @Sendable (Int64, Int64, String) -> Void
     ) async throws {
-        var files: [String] = [
-            "manifest.json",
-            "tokenizer.json",
-            "\(variantID)/text.aimodel",
-            "\(variantID)/vision.aimodel",
-            "\(variantID)/temporal.aimodel",
-        ]
-        if includeANEVision {
-            files.append("ane-fp16/vision.aimodel")
-        }
-
-        let estimatedTotal: Int64 = (variantID == "gpu-fp16" ? 2_606_000_000 : 1_638_000_000) + (includeANEVision ? 858_000_000 : 0)
+        let files = Self.remoteFilePaths(variantID: variantID, includeANEVision: includeANEVision)
+        let estimatedTotal: Int64 = (variantID == "gpu-fp16" ? 2_606_000_000 : 1_620_000_000) + (includeANEVision ? 858_000_000 : 0)
         var completedBytes: Int64 = 0
 
         for remotePath in files {
             try Task.checkCancellation()
             let dest = bundleRoot.appendingPathComponent(remotePath)
-            if FileManager.default.fileExists(atPath: dest.path),
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: dest.path, isDirectory: &isDir),
+               !isDir.boolValue,
                let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
                let sz = attrs[.size] as? Int64, sz > 0
             {
@@ -70,8 +99,17 @@ public actor ClipstralEngine {
                 continue
             }
 
-            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard let url = URL(string: "https://huggingface.co/\(Self.repoID)/resolve/main/\(remotePath)") else {
+            let parentDir = dest.deletingLastPathComponent()
+            var parentIsDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &parentIsDir), !parentIsDir.boolValue {
+                try? FileManager.default.removeItem(at: parentDir)
+            }
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let encodedPath = remotePath
+                .split(separator: "/")
+                .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+                .joined(separator: "/")
+            guard let url = URL(string: "https://huggingface.co/\(Self.repoID)/resolve/main/\(encodedPath)") else {
                 continue
             }
 
@@ -90,9 +128,15 @@ public actor ClipstralEngine {
             }
 
             let (bytes, response) = try await URLSession.shared.bytes(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw NSError(domain: "ClipstralEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Download failed for \(remotePath) (HTTP \(code))"])
+            guard let http = response as? HTTPURLResponse else {
+                throw NSError(domain: "ClipstralEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid response for \(remotePath)"])
+            }
+            // Handle 416 Range Not Satisfiable (stale partial file larger than remote) by cleaning and failing cleanly
+            if http.statusCode == 416 {
+                try? FileManager.default.removeItem(at: partURL)
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw NSError(domain: "ClipstralEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Download failed for \(remotePath) (HTTP \(http.statusCode))"])
             }
 
             let appendMode = http.statusCode == 206 && existingSize > 0
