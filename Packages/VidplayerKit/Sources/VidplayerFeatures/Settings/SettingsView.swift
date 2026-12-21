@@ -156,7 +156,7 @@ public struct VidplayerSettingsView: View {
                         container.showToast("Thumbnail cache cleared")
                     }
                 }
-                Button("Open Mistral Clipstral AI Hub…") {
+                Button("Open AI Hub…") {
                     container.showingAIHubSheet = true
                 }
             }

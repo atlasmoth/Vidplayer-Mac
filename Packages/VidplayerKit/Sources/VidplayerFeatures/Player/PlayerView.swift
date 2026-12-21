@@ -1248,7 +1248,7 @@ public struct CinemaPlayerView: View {
             }
 
             if vm.indexCoordinator.modelState.status != .ready {
-                Text("Download Mistral Clipstral in AI Hub to search inside videos.")
+                Text("Enable AI Search in AI Hub to jump to scenes inside videos.")
                     .font(.caption)
                     .foregroundStyle(VidplayerTheme.onSurfaceVariant)
             } else if vm.inVideoSearchHits.isEmpty && !vm.inVideoSearchText.isEmpty && !vm.isSearchingInVideo {

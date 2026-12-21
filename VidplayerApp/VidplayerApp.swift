@@ -102,7 +102,7 @@ struct VidplayerApp: App {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
 
-                Button("Mistral Clipstral AI Hub…") {
+                Button("AI Hub…") {
                     container.showingAIHubSheet = true
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])

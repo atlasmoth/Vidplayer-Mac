@@ -174,7 +174,7 @@ public struct LibraryShellView: View {
             }
             Button("Cancel", role: .cancel) { newCollectionName = "" }
         } message: {
-            Text("Saves “\(vm.searchText)” as a dynamic Clipstral semantic collection.")
+            Text("Saves “\(vm.searchText)” as a dynamic Smart Collection.")
         }
         .alert("New Playlist", isPresented: $showNewPlaylistAlert) {
             TextField("Playlist name", text: $newPlaylistName)
@@ -321,7 +321,7 @@ public struct LibraryShellView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(VidplayerTheme.aiPeriwinkle)
-                    Text("Mistral Clipstral")
+                    Text("AI Search")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(VidplayerTheme.onSurface)
                     Spacer()
@@ -394,7 +394,7 @@ public struct LibraryShellView: View {
                 ExpressiveEmptyCard(
                     systemImage: "film.stack",
                     title: "Welcome to Vidplayer",
-                    message: "Add any folder, external drive, or SMB share. Play every format with AVFoundation + libmpv, and search scenes offline with Mistral Clipstral.",
+                    message: "Add any folder, external drive, or SMB share. Play every format natively and search scenes, photos, and dialogue completely offline.",
                     primaryTitle: "Add Video Folder",
                     onPrimary: { container.addFolder() },
                     secondaryTitle: "Open AI Hub",
@@ -432,7 +432,7 @@ public struct LibraryShellView: View {
                                             systemImage: vm.hasActiveSearch ? "sparkle.magnifyingglass" : "film",
                                             title: vm.hasActiveSearch ? "No matching scenes or titles" : "No videos here yet",
                                             message: vm.hasActiveSearch
-                                                ? "Try another phrase, drop a reference photo, or verify Clipstral indexing in AI Hub."
+                                                ? "Try another phrase, drop a reference photo, or check AI Search indexing in AI Hub."
                                                 : "Add a folder or refresh your sources.",
                                             primaryTitle: vm.hasActiveSearch ? "Clear Search" : "Add Folder",
                                             onPrimary: {

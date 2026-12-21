@@ -178,7 +178,7 @@ public struct SourcesSheetView: View {
     private func duplicatesTab(vm: LibraryViewModel) -> some View {
         VStack(spacing: 12) {
             HStack {
-                Text("Uses Mistral Clipstral embeddings (≥ 96% cosine similarity) to catch re-encodes and identical clips.")
+                Text("Uses on-device visual embeddings (≥ 96% similarity) to catch re-encodes and identical clips.")
                     .font(.caption)
                     .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                 Spacer()
@@ -204,7 +204,7 @@ public struct SourcesSheetView: View {
                 ExpressiveEmptyCard(
                     systemImage: "square.on.square.dashed",
                     title: "No perceptual duplicates found",
-                    message: "Index your library with Clipstral, then click Scan Library to discover duplicate or re-encoded videos."
+                    message: "Enable AI Search indexing, then click Scan Library to discover duplicate or re-encoded videos."
                 )
                 Spacer()
             } else {
@@ -347,10 +347,10 @@ public struct SmartAIHubSheetView: View {
                             .foregroundStyle(VidplayerTheme.aiPeriwinkle)
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Mistral Clipstral · Apple CoreAI")
+                        Text("AI Hub · On-Device Models")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(VidplayerTheme.onSurface)
-                        Text("100% offline 1024-d multimodal search across scenes, 16-frame clips, titles & quotes")
+                        Text("100% offline visual search, 16-frame scene understanding, and neural voice dubbing")
                             .font(.caption)
                             .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                     }
@@ -368,7 +368,7 @@ public struct SmartAIHubSheetView: View {
                     // Model Card
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("On-Device Model Bundle")
+                            Text("Visual Search Model (Mistral Clipstral · CoreAI)")
                                 .font(.headline)
                                 .foregroundStyle(VidplayerTheme.onSurface)
                             Spacer()

@@ -460,7 +460,7 @@ public final class LibraryViewModel {
 
     public func searchByImageURL(_ url: URL) async {
         guard indexCoordinator.modelState.status == .ready else {
-            onToast?("Download Mistral Clipstral in AI Hub to search by image")
+            onToast?("Enable AI Search in AI Hub to search by image")
             return
         }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -474,7 +474,7 @@ public final class LibraryViewModel {
 
     public func searchByCGImage(_ cgImage: CGImage, label: String) async {
         guard indexCoordinator.modelState.status == .ready else {
-            onToast?("Download Mistral Clipstral in AI Hub to search by image")
+            onToast?("Enable AI Search in AI Hub to search by image")
             return
         }
         textSearchTask?.cancel()
@@ -505,7 +505,7 @@ public final class LibraryViewModel {
 
     public func searchSimilarToVideo(_ video: VideoItem) async {
         guard indexCoordinator.modelState.status == .ready else {
-            onToast?("Download Mistral Clipstral in AI Hub to find similar scenes")
+            onToast?("Enable AI Search in AI Hub to find similar scenes")
             return
         }
         textSearchTask?.cancel()
@@ -574,7 +574,7 @@ public final class LibraryViewModel {
 
     public func activateSmartCollection(_ collection: SmartCollection) {
         guard indexCoordinator.modelState.status == .ready else {
-            onToast?("Download Mistral Clipstral in AI Hub to use Smart Collections")
+            onToast?("Enable AI Search in AI Hub to use Smart Collections")
             return
         }
         textSearchTask?.cancel()
