@@ -196,6 +196,7 @@ public struct FolderEntry: Identifiable, Hashable, Sendable {
 public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiable {
     case all
     case folders
+    case history
     case favorites
     case playlists
     case duplicates
@@ -206,6 +207,7 @@ public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiab
         switch self {
         case .all: "All Videos"
         case .folders: "Folders"
+        case .history: "History"
         case .favorites: "Favorites"
         case .playlists: "Playlists"
         case .duplicates: "Duplicates"
@@ -216,6 +218,7 @@ public enum LibraryViewMode: String, Codable, Sendable, CaseIterable, Identifiab
         switch self {
         case .all: "film.stack"
         case .folders: "folder"
+        case .history: "clock.arrow.circlepath"
         case .favorites: "heart"
         case .playlists: "text.badge.star"
         case .duplicates: "square.on.square.dashed"
