@@ -285,7 +285,8 @@ public actor ThumbnailService {
                 width = Int(abs(transformed.width).rounded())
                 height = Int(abs(transformed.height).rounded())
             }
-            isHDR = track.hasMediaCharacteristic(.containsHDRVideo)
+            let characteristics = (try? await track.load(.mediaCharacteristics)) ?? []
+            isHDR = characteristics.contains(.containsHDRVideo)
             if let descs = try? await track.load(.formatDescriptions), let first = descs.first {
                 let sub = CMFormatDescriptionGetMediaSubType(first)
                 codec = Self.codecName(from: sub)
