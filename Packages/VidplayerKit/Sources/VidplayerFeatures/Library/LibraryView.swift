@@ -1,0 +1,1268 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+import UniformTypeIdentifiers
+import VidplayerData
+import VidplayerDesignSystem
+import VidplayerIntelligence
+import VidplayerModels
+import VidplayerPlatform
+import VidplayerPlayback
+
+public struct VidplayerRootView: View {
+    public let container: AppContainer
+
+    public init(container: AppContainer) {
+        self.container = container
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottom) {
+            VidplayerTheme.canvas.ignoresSafeArea()
+
+            if container.isPlayerPresented {
+                CinemaPlayerView(container: container)
+                    .transition(.opacity)
+            } else {
+                LibraryShellView(container: container)
+                    .transition(.opacity)
+            }
+
+            if let toast = container.statusToast {
+                Text(toast)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(VidplayerTheme.surfaceHigh.opacity(0.95))
+                            .overlay(Capsule().strokeBorder(VidplayerTheme.hairline))
+                    )
+                    .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+                    .padding(.bottom, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: container.isPlayerPresented)
+        .animation(.easeInOut(duration: 0.2), value: container.statusToast)
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: Binding(
+            get: { container.showingSourcesSheet },
+            set: { container.showingSourcesSheet = $0 }
+        )) {
+            SourcesSheetView(container: container)
+        }
+        .sheet(isPresented: Binding(
+            get: { container.showingAIHubSheet },
+            set: { container.showingAIHubSheet = $0 }
+        )) {
+            SmartAIHubSheetView(container: container)
+        }
+        .sheet(item: Binding(
+            get: { container.libraryVM.inspectorVideo },
+            set: { container.libraryVM.inspectorVideo = $0 }
+        )) { video in
+            VideoInspectorSheet(video: video, container: container)
+        }
+        .task {
+            await container.bootstrap()
+        }
+    }
+}
+
+public struct LibraryShellView: View {
+    public let container: AppContainer
+
+    @FocusState private var isSearchFocused: Bool
+    @State private var showSaveCollectionSheet = false
+    @State private var newCollectionName = ""
+    @State private var showNewPlaylistAlert = false
+    @State private var newPlaylistName = ""
+    @State private var pendingPlaylistVideoId: String?
+    @State private var isDropTargeted = false
+
+    public init(container: AppContainer) {
+        self.container = container
+    }
+
+    public var body: some View {
+        let vm = container.libraryVM
+        NavigationSplitView {
+            sidebar(vm: vm)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 248, max: 300)
+        } detail: {
+            detailContent(vm: vm)
+        }
+        .background(VidplayerTheme.canvas)
+        .onChange(of: vm.searchFocusRequestID) { _, _ in
+            isSearchFocused = true
+        }
+        .dropDestination(for: URL.self) { items, _ in
+            guard let url = items.first else { return false }
+            let ext = url.pathExtension.lowercased()
+            if ["png", "jpg", "jpeg", "heic", "webp", "tiff"].contains(ext) {
+                Task { await vm.searchByImageURL(url) }
+                return true
+            }
+            if VideoItem.supportedVideoExtensions.contains(ext) {
+                container.handleExternalURLs([url])
+                return true
+            }
+            return false
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(VidplayerTheme.aiPeriwinkle, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
+                    .background(VidplayerTheme.aiPeriwinkleContainer.opacity(0.25))
+                    .overlay {
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.badge.plus")
+                                .font(.system(size: 38, weight: .semibold))
+                                .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                            Text("Drop an image to search matching scenes, or a video to play")
+                                .font(.headline)
+                                .foregroundStyle(VidplayerTheme.onSurface)
+                        }
+                    }
+                    .padding(16)
+                    .allowsHitTesting(false)
+            }
+        }
+        .alert("Save Smart Collection", isPresented: $showSaveCollectionSheet) {
+            TextField("Collection name", text: $newCollectionName)
+            Button("Save") {
+                vm.saveCurrentSearchAsSmartCollection(name: newCollectionName)
+                newCollectionName = ""
+            }
+            Button("Cancel", role: .cancel) { newCollectionName = "" }
+        } message: {
+            Text("Saves “\(vm.searchText)” as a dynamic Clipstral semantic collection.")
+        }
+        .alert("New Playlist", isPresented: $showNewPlaylistAlert) {
+            TextField("Playlist name", text: $newPlaylistName)
+            Button("Create") {
+                vm.createPlaylist(name: newPlaylistName, initialVideoId: pendingPlaylistVideoId)
+                newPlaylistName = ""
+                pendingPlaylistVideoId = nil
+            }
+            Button("Cancel", role: .cancel) {
+                newPlaylistName = ""
+                pendingPlaylistVideoId = nil
+            }
+        }
+    }
+
+    // MARK: - Sidebar
+
+    private func sidebar(vm: LibraryViewModel) -> some View {
+        VStack(spacing: 0) {
+            List {
+                Section("Library") {
+                    ForEach(LibraryViewMode.allCases) { mode in
+                        Button {
+                            vm.setViewMode(mode)
+                        } label: {
+                            HStack {
+                                Label(mode.label, systemImage: mode.systemImage)
+                                    .foregroundStyle(
+                                        vm.viewMode == mode && vm.activeSmartCollection == nil
+                                            ? VidplayerTheme.accentPeach
+                                            : VidplayerTheme.onSurface
+                                    )
+                                Spacer()
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if !vm.smartCollections.isEmpty {
+                    Section("Smart Collections") {
+                        ForEach(vm.smartCollections) { col in
+                            HStack {
+                                Button {
+                                    vm.activateSmartCollection(col)
+                                } label: {
+                                    Label(col.name, systemImage: "sparkles")
+                                        .foregroundStyle(
+                                            vm.activeSmartCollection?.id == col.id
+                                                ? VidplayerTheme.aiPeriwinkle
+                                                : VidplayerTheme.onSurface
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                            .contextMenu {
+                                Button("Delete Collection", role: .destructive) {
+                                    vm.deleteSmartCollection(col)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Folders & Drives") {
+                    Button {
+                        vm.selectSource(nil)
+                    } label: {
+                        HStack {
+                            Label("All Sources", systemImage: "internaldrive")
+                                .foregroundStyle(vm.activeSourceId == nil ? VidplayerTheme.accentPeach : VidplayerTheme.onSurface)
+                            Spacer()
+                            Text("\(vm.videos.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(vm.sources) { source in
+                        Button {
+                            vm.selectSource(source.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: source.isLocked ? "lock.fill" : "folder.fill")
+                                    .foregroundStyle(
+                                        source.isLocked
+                                            ? VidplayerTheme.aiPeriwinkle
+                                            : (vm.activeSourceId == source.id ? VidplayerTheme.accentPeach : VidplayerTheme.onSurfaceVariant)
+                                    )
+                                Text(source.name)
+                                    .lineLimit(1)
+                                    .foregroundStyle(vm.activeSourceId == source.id ? VidplayerTheme.accentPeach : VidplayerTheme.onSurface)
+                                Spacer()
+                                Text("\(source.videoCount)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Rescan Folder") { Task { await vm.syncSource(source) } }
+                            Button(source.isLocked ? "Remove Touch ID Lock" : "Lock with Touch ID") {
+                                Task { await vm.toggleSourceLock(source) }
+                            }
+                            Divider()
+                            Button("Remove Source", role: .destructive) { Task { await vm.deleteSource(source) } }
+                        }
+                    }
+
+                    Button {
+                        container.addFolder()
+                    } label: {
+                        Label("Add Folder…", systemImage: "plus.circle")
+                            .foregroundStyle(VidplayerTheme.accentPeach)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+
+            Divider().overlay(VidplayerTheme.hairline)
+            aiStatusCard
+                .padding(12)
+        }
+        .background(VidplayerTheme.surfaceLow)
+    }
+
+    private var aiStatusCard: some View {
+        let model = container.indexCoordinator.modelState
+        let progress = container.indexCoordinator.indexProgress
+
+        return Button {
+            container.showingAIHubSheet = true
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    Text("Mistral Clipstral")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.onSurface)
+                    Spacer()
+                    if model.status == .ready {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                    }
+                }
+                switch model.status {
+                case .notDownloaded:
+                    Text("Tap to enable offline scene & image search")
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        .multilineTextAlignment(.leading)
+                case .downloading:
+                    ProgressView(value: model.progress)
+                        .tint(VidplayerTheme.aiPeriwinkle)
+                    Text("Downloading \(Int(model.progress * 100))%…")
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                case .ready:
+                    if progress.isRunning {
+                        ProgressView(value: progress.progressFraction)
+                            .tint(VidplayerTheme.accentPeach)
+                        Text("Indexing \(progress.indexedVideos)/\(progress.totalVideos)…")
+                            .font(.caption2)
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    } else {
+                        Text("\(progress.indexedVideos)/\(progress.totalVideos) indexed · \(progress.totalEmbeddings) vectors")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    }
+                case .failed:
+                    Text("Download failed — tap to retry")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(VidplayerTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(VidplayerTheme.aiPeriwinkle.opacity(0.24)))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Detail Content
+
+    private func detailContent(vm: LibraryViewModel) -> some View {
+        VStack(spacing: 0) {
+            topBar(vm: vm)
+            Divider().overlay(VidplayerTheme.hairline)
+
+            if vm.hasActiveVisualFilter {
+                activeVisualFilterBanner(vm: vm)
+            }
+
+            if !vm.searchHistory.isEmpty && (isSearchFocused || !vm.hasActiveSearch) {
+                recentSearchesStrip(vm: vm)
+            }
+
+            if vm.videos.isEmpty && vm.sources.isEmpty {
+                Spacer()
+                ExpressiveEmptyCard(
+                    systemImage: "film.stack",
+                    title: "Welcome to Vidplayer",
+                    message: "Add any folder, external drive, or SMB share. Play every format with AVFoundation + libmpv, and search scenes offline with Mistral Clipstral.",
+                    primaryTitle: "Add Video Folder",
+                    onPrimary: { container.addFolder() },
+                    secondaryTitle: "Open AI Hub",
+                    onSecondary: { container.showingAIHubSheet = true }
+                )
+                Spacer()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            Color.clear.frame(height: 1).id("library_top")
+
+                            if !vm.hasActiveSearch && vm.viewMode == .all && !vm.continueWatchingVideos.isEmpty {
+                                continueWatchingSection(vm: vm)
+                            }
+
+                            if vm.viewMode == .folders && vm.selectedFolderPath == nil && !vm.hasActiveSearch {
+                                foldersGrid(vm: vm)
+                            } else if vm.viewMode == .playlists && vm.selectedPlaylistId == nil && !vm.hasActiveSearch {
+                                playlistsGrid(vm: vm)
+                            } else {
+                                if let folder = vm.selectedFolderPath {
+                                    breadcrumbHeader(title: folder) { vm.selectedFolderPath = nil }
+                                } else if let pid = vm.selectedPlaylistId,
+                                          let pl = vm.playlists.first(where: { $0.id == pid })
+                                {
+                                    breadcrumbHeader(title: pl.name) { vm.selectedPlaylistId = nil }
+                                }
+
+                                let items = vm.displayedVideos
+                                if items.isEmpty {
+                                    HStack {
+                                        Spacer()
+                                        ExpressiveEmptyCard(
+                                            systemImage: vm.hasActiveSearch ? "sparkle.magnifyingglass" : "film",
+                                            title: vm.hasActiveSearch ? "No matching scenes or titles" : "No videos here yet",
+                                            message: vm.hasActiveSearch
+                                                ? "Try another phrase, drop a reference photo, or verify Clipstral indexing in AI Hub."
+                                                : "Add a folder or refresh your sources.",
+                                            primaryTitle: vm.hasActiveSearch ? "Clear Search" : "Add Folder",
+                                            onPrimary: {
+                                                if vm.hasActiveSearch {
+                                                    vm.clearSearch(refocus: true)
+                                                } else {
+                                                    container.addFolder()
+                                                }
+                                            }
+                                        )
+                                        Spacer()
+                                    }
+                                    .padding(.top, 40)
+                                } else {
+                                    videosSection(items: items, vm: vm)
+                                }
+                            }
+                        }
+                        .padding(20)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if vm.displayedVideos.count > 12 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo("library_top", anchor: .top)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.callout.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .frame(width: 38, height: 38)
+                                    .background(Circle().fill(VidplayerTheme.accentPeach))
+                                    .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(20)
+                            .help("Scroll to top")
+                        }
+                    }
+                }
+            }
+        }
+        .background(VidplayerTheme.canvas)
+    }
+
+    private func topBar(vm: LibraryViewModel) -> some View {
+        HStack(spacing: 12) {
+            // Search Pill
+            HStack(spacing: 8) {
+                Image(systemName: vm.isVisualSearching ? "sparkles" : "magnifyingglass")
+                    .foregroundStyle(vm.isVisualSearching ? VidplayerTheme.aiPeriwinkle : VidplayerTheme.onSurfaceVariant)
+
+                TextField(
+                    "Search titles, scenes, objects, or quotes…",
+                    text: Binding(
+                        get: { vm.searchText },
+                        set: { vm.updateSearchText($0) }
+                    )
+                )
+                .textFieldStyle(.plain)
+                .focused($isSearchFocused)
+                .foregroundStyle(VidplayerTheme.onSurface)
+
+                if vm.isVisualSearching {
+                    ProgressView().controlSize(.small)
+                }
+
+                if !vm.searchText.isEmpty {
+                    Button {
+                        newCollectionName = vm.searchText
+                        showSaveCollectionSheet = true
+                    } label: {
+                        Image(systemName: "sparkle.magnifyingglass")
+                            .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save as Smart Collection")
+
+                    Button {
+                        vm.clearSearch(refocus: true)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                }
+
+                Divider().frame(height: 16).overlay(VidplayerTheme.hairline)
+
+                Button {
+                    vm.pickAndSearchByImage()
+                } label: {
+                    Image(systemName: "photo.badge.magnifyingglass")
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                }
+                .buttonStyle(.plain)
+                .help("Search videos by image file")
+
+                Button {
+                    container.pasteImageToSearch()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+                .buttonStyle(.plain)
+                .help("Paste image from clipboard to search (⌘⇧V)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(VidplayerTheme.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(isSearchFocused ? VidplayerTheme.accentPeach.opacity(0.6) : VidplayerTheme.hairline)
+                    )
+            )
+            .frame(maxWidth: 460)
+
+            Spacer()
+
+            // Layout Switcher
+            HStack(spacing: 2) {
+                ForEach(LibraryLayoutMode.allCases) { mode in
+                    Button {
+                        vm.setLayoutMode(mode)
+                    } label: {
+                        Image(systemName: mode.systemImage)
+                            .font(.callout)
+                            .foregroundStyle(vm.layoutMode == mode ? .black : VidplayerTheme.onSurfaceVariant)
+                            .frame(width: 28, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(vm.layoutMode == mode ? VidplayerTheme.accentPeach : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(mode.label)
+                }
+            }
+            .padding(3)
+            .background(RoundedRectangle(cornerRadius: 9).fill(VidplayerTheme.surface))
+
+            // Sort Menu
+            Menu {
+                ForEach(SortField.allCases) { field in
+                    Button {
+                        vm.setSortField(field)
+                    } label: {
+                        HStack {
+                            Text(field.label)
+                            if vm.sortField == field {
+                                Image(systemName: vm.sortDirection == .ascending ? "chevron.up" : "chevron.down")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(vm.sortField.label, systemImage: "arrow.up.arrow.down")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(VidplayerTheme.surface))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                Task { await vm.syncAllSources() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .rotationEffect(.degrees(vm.isSyncing ? 360 : 0))
+            }
+            .buttonStyle(.bordered)
+            .help("Refresh library")
+
+            Button {
+                container.showingSourcesSheet = true
+            } label: {
+                Image(systemName: "folder.badge.gearshape")
+            }
+            .buttonStyle(.bordered)
+            .help("Sources, Touch ID Vault & Duplicates")
+
+            Button {
+                container.showingAIHubSheet = true
+            } label: {
+                Label("AI Hub", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(VidplayerTheme.aiPeriwinkleContainer)
+            .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(VidplayerTheme.surfaceLow)
+    }
+
+    private func activeVisualFilterBanner(vm: LibraryViewModel) -> some View {
+        HStack(spacing: 12) {
+            if let path = vm.activeImageSearchPath {
+                VideoThumbnailImage(path: path)
+                    .frame(width: 48, height: 32)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Visual Image Search")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    Text(vm.activeImageSearchLabel ?? "Photo query")
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+            } else if let similar = vm.activeSimilarVideo {
+                VideoThumbnailImage(path: similar.thumbnailPath)
+                    .frame(width: 48, height: 32)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Similar Scenes to")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    Text(similar.title)
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            } else if let col = vm.activeSmartCollection {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Smart Collection: \(col.name)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    Text("Query: “\(col.queryText)”")
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+            }
+            Spacer()
+            Button("Clear") {
+                vm.clearSearch(refocus: false)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(VidplayerTheme.aiPeriwinkleContainer.opacity(0.35))
+    }
+
+    private func recentSearchesStrip(vm: LibraryViewModel) -> some View {
+        HStack(spacing: 8) {
+            Text("Recent")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(vm.searchHistory.prefix(10)) { entry in
+                        HStack(spacing: 6) {
+                            Button {
+                                vm.replaySearchHistory(entry)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if entry.kind != .text, let path = entry.imagePath {
+                                        VideoThumbnailImage(path: path)
+                                            .frame(width: 22, height: 16)
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    } else {
+                                        Image(systemName: entry.kind == .text ? "clock.arrow.circlepath" : "photo")
+                                            .font(.caption2)
+                                            .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                                    }
+                                    Text(entry.label)
+                                        .font(.caption)
+                                        .foregroundStyle(VidplayerTheme.onSurface)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                vm.removeSearchHistory(entry)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(VidplayerTheme.surface))
+                        .overlay(Capsule().strokeBorder(VidplayerTheme.hairline))
+                    }
+                }
+            }
+            Button("Clear") {
+                vm.clearSearchHistory()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(VidplayerTheme.accentPeach)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .background(VidplayerTheme.surfaceLow.opacity(0.7))
+    }
+
+    // MARK: - Continue Watching
+
+    private func continueWatchingSection(vm: LibraryViewModel) -> some View {
+        let items = vm.continueWatchingVideos
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                if let first = items.first {
+                    container.openVideo(first, queue: items)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Continue Watching")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.onSurface)
+                    Image(systemName: "chevron.right")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.accentPeach)
+                }
+            }
+            .buttonStyle(.plain)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(items) { video in
+                        let progress = vm.progressMap[video.id]
+                        Button {
+                            container.openVideo(video, queue: items)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .bottomLeading) {
+                                    VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
+                                        .frame(width: 230, height: 130)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                    if let p = progress, p.progressFraction > 0.01 {
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Rectangle().fill(Color.black.opacity(0.55))
+                                                Rectangle()
+                                                    .fill(VidplayerTheme.accentPeach)
+                                                    .frame(width: geo.size.width * p.progressFraction)
+                                            }
+                                            .frame(height: 3.5)
+                                        }
+                                        .frame(height: 3.5)
+                                        .clipShape(Capsule())
+                                        .padding(6)
+                                    }
+                                }
+                                Text(video.title)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(VidplayerTheme.onSurface)
+                                    .lineLimit(1)
+                                    .frame(width: 230, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Folders & Playlists
+
+    private func foldersGrid(vm: LibraryViewModel) -> some View {
+        let columns = [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 16)]
+        return LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(vm.folders) { folder in
+                Button {
+                    vm.selectedFolderPath = folder.path
+                } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ZStack(alignment: .bottomTrailing) {
+                            VideoThumbnailImage(path: folder.previewThumbnailPath, fallbackHue: VideoFormatting.hue(for: folder.path))
+                                .frame(height: 132)
+                                .frame(maxWidth: .infinity)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Label("\(folder.videoCount)", systemImage: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VidplayerTheme.onSurface)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(.black.opacity(0.72)))
+                                .padding(8)
+                        }
+                        Text(folder.name)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(VidplayerTheme.onSurface)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func playlistsGrid(vm: LibraryViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Playlists")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                Spacer()
+                Button {
+                    pendingPlaylistVideoId = nil
+                    showNewPlaylistAlert = true
+                } label: {
+                    Label("New Playlist", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VidplayerTheme.accentPeach)
+                .foregroundStyle(.black)
+            }
+
+            if vm.playlists.isEmpty {
+                ExpressiveEmptyCard(
+                    systemImage: "text.badge.star",
+                    title: "No playlists yet",
+                    message: "Create a custom playlist or right-click any video to add it.",
+                    primaryTitle: "New Playlist",
+                    onPrimary: { showNewPlaylistAlert = true }
+                )
+            } else {
+                let columns = [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 16)]
+                LazyVGrid(columns: columns, spacing: 16) {
+                    ForEach(vm.playlists) { pl in
+                        Button {
+                            vm.selectedPlaylistId = pl.id
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "text.badge.star")
+                                    .font(.title2)
+                                    .foregroundStyle(VidplayerTheme.accentPeach)
+                                    .frame(width: 44, height: 44)
+                                    .background(RoundedRectangle(cornerRadius: 12).fill(VidplayerTheme.surfaceHigh))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pl.name)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(VidplayerTheme.onSurface)
+                                        .lineLimit(1)
+                                    Text("\(pl.videoIds.count) video\(pl.videoIds.count == 1 ? "" : "s")")
+                                        .font(.caption)
+                                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                            .background(RoundedRectangle(cornerRadius: 16).fill(VidplayerTheme.surfaceLow))
+                            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(VidplayerTheme.hairline))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Delete Playlist", role: .destructive) { vm.deletePlaylist(pl) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func breadcrumbHeader(title: String, onBack: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button(action: onBack) {
+                Label("Back", systemImage: "chevron.left")
+            }
+            .buttonStyle(.bordered)
+            Text(title)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(VidplayerTheme.onSurface)
+            Spacer()
+        }
+    }
+
+    // MARK: - Videos Grid / List / Detailed
+
+    @ViewBuilder
+    private func videosSection(items: [VideoItem], vm: LibraryViewModel) -> some View {
+        switch vm.layoutMode {
+        case .grid:
+            let columns = [GridItem(.adaptive(minimum: 250, maximum: 320), spacing: 18)]
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(items) { video in
+                    VideoGridCard(
+                        video: video,
+                        progress: vm.progressMap[video.id],
+                        hit: vm.visualHitsByVideoId[video.id],
+                        hoverPreview: container.hoverPreview,
+                        onOpen: { startMs in
+                            container.openVideo(video, queue: items, startPositionMs: startMs)
+                        }
+                    )
+                    .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
+                    .contextMenu { videoContextMenu(video: video, queue: items, vm: vm) }
+                }
+            }
+        case .list, .detailedList:
+            LazyVStack(spacing: 8) {
+                ForEach(items) { video in
+                    VideoListRow(
+                        video: video,
+                        progress: vm.progressMap[video.id],
+                        hit: vm.visualHitsByVideoId[video.id],
+                        detailed: vm.layoutMode == .detailedList,
+                        onOpen: { startMs in
+                            container.openVideo(video, queue: items, startPositionMs: startMs)
+                        }
+                    )
+                    .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
+                    .contextMenu { videoContextMenu(video: video, queue: items, vm: vm) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func videoContextMenu(video: VideoItem, queue: [VideoItem], vm: LibraryViewModel) -> some View {
+        let hit = vm.visualHitsByVideoId[video.id]
+        Button("Play") {
+            container.openVideo(video, queue: queue, startPositionMs: hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+        }
+        Button("Play from Beginning") {
+            container.openVideo(video, queue: queue, startPositionMs: 0)
+        }
+        Divider()
+        Button("Find Similar Videos") {
+            Task { await vm.searchSimilarToVideo(video) }
+        }
+        Button(video.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
+            vm.toggleFavorite(video)
+        }
+        Menu("Add to Playlist") {
+            ForEach(vm.playlists) { pl in
+                Button(pl.name) { vm.addVideo(video, toPlaylist: pl) }
+            }
+            Divider()
+            Button("New Playlist…") {
+                pendingPlaylistVideoId = video.id
+                showNewPlaylistAlert = true
+            }
+        }
+        Divider()
+        Button("Inspect Video Info") { vm.inspectorVideo = video }
+        Button("Reveal in Finder") {
+            if let url = video.url {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+}
+
+// MARK: - Grid Card with Live Hover Preview
+
+private struct VideoGridCard: View {
+    let video: VideoItem
+    let progress: PlaybackProgress?
+    let hit: VisualSearchHit?
+    let hoverPreview: HoverPreviewController
+    let onOpen: (Int64?) -> Void
+
+    @State private var isHovered = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    var body: some View {
+        let isPreviewing = hoverPreview.activeVideoId == video.id
+        Button {
+            onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geo in
+                    ZStack {
+                        VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
+                        if isPreviewing {
+                            AVPlayerSurfaceView(player: hoverPreview.player, resizeMode: .fill)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .overlay(alignment: .topLeading) {
+                        if let hit {
+                            VisualMatchPill(hit: hit)
+                                .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if video.prefersMpvBackend {
+                            Text("MPV")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                                .foregroundStyle(VidplayerTheme.accentPeach)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(.black.opacity(0.75)))
+                                .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if video.durationMs > 0 {
+                            Text(VideoFormatting.duration(video.durationMs))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(.black.opacity(0.75)))
+                                .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let p = progress, p.progressFraction > 0.01 {
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.black.opacity(0.45))
+                                Rectangle()
+                                    .fill(VidplayerTheme.accentPeach)
+                                    .frame(width: geo.size.width * p.progressFraction)
+                            }
+                            .frame(height: 3)
+                        }
+                    }
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case let .active(loc):
+                            if isPreviewing && geo.size.width > 10 {
+                                hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
+                            }
+                        case .ended:
+                            break
+                        }
+                    }
+                }
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isHovered ? VidplayerTheme.accentPeach.opacity(0.65) : VidplayerTheme.hairline, lineWidth: isHovered ? 1.5 : 1)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(video.title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.onSurface)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(VideoFormatting.bytes(video.sizeBytes))
+                        Text("·")
+                        Text(video.fileExtension.uppercased())
+                        if video.isFavorite {
+                            Image(systemName: "heart.fill")
+                                .foregroundStyle(VidplayerTheme.accentPeach)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(isHovered ? 1.015 : 1.0)
+        .animation(.easeOut(duration: 0.16), value: isHovered)
+        .onHover { hovering in
+            isHovered = hovering
+            hoverTask?.cancel()
+            if hovering && !video.prefersMpvBackend {
+                hoverTask = Task {
+                    try? await Task.sleep(for: .milliseconds(550))
+                    if !Task.isCancelled {
+                        hoverPreview.startPreview(video: video)
+                    }
+                }
+            } else if hoverPreview.activeVideoId == video.id {
+                hoverPreview.stopPreview()
+            }
+        }
+    }
+}
+
+private struct VideoListRow: View {
+    let video: VideoItem
+    let progress: PlaybackProgress?
+    let hit: VisualSearchHit?
+    let detailed: Bool
+    let onOpen: (Int64?) -> Void
+
+    var body: some View {
+        Button {
+            onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+        } label: {
+            HStack(spacing: 14) {
+                VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
+                    .frame(width: detailed ? 148 : 96, height: detailed ? 84 : 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(video.title)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(VidplayerTheme.onSurface)
+                            .lineLimit(1)
+                        if let hit {
+                            VisualMatchPill(hit: hit)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        if video.durationMs > 0 {
+                            Text(VideoFormatting.duration(video.durationMs))
+                        }
+                        Text(VideoFormatting.bytes(video.sizeBytes))
+                        Text(video.fileExtension.uppercased())
+                        if detailed && !video.relativePath.isEmpty {
+                            Text("· \(video.relativePath)")
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+
+                    if detailed, let p = progress, p.progressFraction > 0.01 {
+                        ProgressView(value: p.progressFraction)
+                            .tint(VidplayerTheme.accentPeach)
+                            .frame(maxWidth: 220)
+                    }
+                }
+                Spacer()
+                if video.isFavorite {
+                    Image(systemName: "heart.fill")
+                        .foregroundStyle(VidplayerTheme.accentPeach)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12).fill(VidplayerTheme.surfaceLow))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(VidplayerTheme.hairline))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+public struct VideoThumbnailImage: View {
+    public let path: String?
+    public var fallbackHue: Double = 0.08
+
+    public init(path: String?, fallbackHue: Double = 0.08) {
+        self.path = path
+        self.fallbackHue = fallbackHue
+    }
+
+    public var body: some View {
+        if let path, let image = ThumbnailImageCache.shared.image(forPath: path) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+        } else {
+            LinearGradient(
+                colors: [
+                    Color(hue: fallbackHue, saturation: 0.35, brightness: 0.24),
+                    VidplayerTheme.surfaceHigh,
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .overlay {
+                Image(systemName: "film")
+                    .font(.title2)
+                    .foregroundStyle(Color.white.opacity(0.28))
+            }
+        }
+    }
+}
+
+@MainActor
+private final class ThumbnailImageCache {
+    static let shared = ThumbnailImageCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.countLimit = 400
+    }
+
+    func image(forPath path: String) -> NSImage? {
+        let key = path as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let loaded = NSImage(contentsOfFile: path) else { return nil }
+        cache.setObject(loaded, forKey: key)
+        return loaded
+    }
+}
+
+private struct VideoInspectorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let video: VideoItem
+    let container: AppContainer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Video Inspector")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
+                .frame(height: 180)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+            Text(video.title)
+                .font(.headline)
+                .foregroundStyle(VidplayerTheme.onSurface)
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+                infoRow("File", video.fileName)
+                infoRow("Format", "\(video.fileExtension.uppercased()) (\(video.prefersMpvBackend ? "libmpv / MoltenVK" : "AVFoundation HDR"))")
+                infoRow("Duration", video.durationMs > 0 ? VideoFormatting.duration(video.durationMs) : "Unknown")
+                infoRow("Size", VideoFormatting.bytes(video.sizeBytes))
+                infoRow("Path", video.url?.path ?? video.relativePath)
+            }
+
+            Spacer()
+
+            HStack {
+                Button("Reveal in Finder") {
+                    if let url = video.url {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+                .buttonStyle(.bordered)
+
+                Button("Find Similar") {
+                    dismiss()
+                    Task { await container.libraryVM.searchSimilarToVideo(video) }
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button("Play Video") {
+                    dismiss()
+                    container.openVideo(video, queue: container.libraryVM.displayedVideos)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VidplayerTheme.accentPeach)
+                .foregroundStyle(.black)
+            }
+        }
+        .padding(20)
+        .frame(width: 480, height: 470)
+        .background(VidplayerTheme.canvas)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(VidplayerTheme.onSurface)
+                .textSelection(.enabled)
+                .lineLimit(2)
+        }
+    }
+}
