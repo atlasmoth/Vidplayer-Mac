@@ -97,7 +97,8 @@ public final class PlayerViewModel {
     public private(set) var queueVisualHits: [String: VisualSearchHit] = [:]
     public private(set) var isQueueSearching = false
 
-    public private(set) var filmstripFrames: [FilmstripFrame] = []
+    public private(set) var seekPreviewImage: CGImage?
+    public private(set) var scrubPreviewFraction: Double = 0
     public var isHoveringScrubber: Bool = false
     public var scrubPreviewMs: Int64 = 0
 
@@ -231,6 +232,8 @@ public final class PlayerViewModel {
         queueSearchTask?.cancel()
         inVideoSearchTask?.cancel()
         filmstripTask?.cancel()
+        seekPreviewImage = nil
+        Task { await filmstripService.clear() }
         osdTask?.cancel()
         scrollMonitor.stop()
         sleepAssertion.setPreventSleep(false)
@@ -264,7 +267,7 @@ public final class PlayerViewModel {
         transform = VideoTransformState()
         chapters = []
         bookmarks = []
-        filmstripFrames = []
+        seekPreviewImage = nil
         lastSavedProgressMs = -1
         speechService.stopDubbing()
 
@@ -866,18 +869,20 @@ public final class PlayerViewModel {
     }
 
     public func updateScrubPreview(fraction: Double) {
-        let dur = controller.durationMs
+        let dur = max(controller.durationMs, currentVideo?.durationMs ?? 0)
         guard dur > 0 else { return }
-        let targetMs = Int64(Double(dur) * min(max(fraction, 0), 1))
+        let clamped = min(max(fraction, 0), 1)
+        let targetMs = Int64(Double(dur) * clamped)
+        scrubPreviewFraction = clamped
         scrubPreviewMs = targetMs
         guard filmstripScrubEnabled else { return }
         filmstripTask?.cancel()
         filmstripTask = Task {
-            try? await Task.sleep(for: .milliseconds(75))
+            try? await Task.sleep(for: .milliseconds(25))
             guard !Task.isCancelled else { return }
-            let frames = await filmstripService.generateStrip(centerMs: targetMs, durationMs: dur)
-            if !Task.isCancelled {
-                filmstripFrames = frames
+            let img = await filmstripService.previewFrame(atMs: targetMs)
+            if !Task.isCancelled, let img {
+                seekPreviewImage = img
             }
         }
     }

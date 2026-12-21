@@ -67,7 +67,7 @@ public struct VidplayerSettingsView: View {
                 set: { val in update { $0.autoPlayNext = val } }
             ))
 
-            Toggle("Show 5-frame filmstrip when scrubbing", isOn: Binding(
+            Toggle("Show thumbnail preview when scrubbing", isOn: Binding(
                 get: { prefs.filmstripScrubEnabled },
                 set: { val in update { $0.filmstripScrubEnabled = val } }
             ))

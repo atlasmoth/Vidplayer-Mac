@@ -411,41 +411,69 @@ public struct CinemaPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Control Dock (Centered Play/Pause Bar + 5-Frame Filmstrip Scrubber)
+    // MARK: - Bottom Control Dock (Centered Play/Pause Bar + Thumb-Tracking Preview Scrubber)
 
     private func bottomControlDock(vm: PlayerViewModel, ctrl: AdaptivePlaybackController) -> some View {
         let duration = max(ctrl.durationMs, vm.currentVideo?.durationMs ?? 1)
         let activePos = isDraggingScrubber ? dragScrubMs : ctrl.positionMs
+        let showPreview = (vm.isHoveringScrubber || isDraggingScrubber) && vm.filmstripScrubEnabled
+        let chapterTitle = vm.chapters.last(where: { $0.startMs <= vm.scrubPreviewMs })?.title
 
         return VStack(spacing: 10) {
-            // 5-frame Hover Filmstrip Preview
-            if (vm.isHoveringScrubber || isDraggingScrubber) && vm.filmstripScrubEnabled && !vm.filmstripFrames.isEmpty {
-                VStack(spacing: 4) {
-                    HStack(spacing: 4) {
-                        ForEach(vm.filmstripFrames) { frame in
+            // Single crisp thumb-tracking YouTube/Netflix-style seek preview thumbnail
+            if showPreview {
+                GeometryReader { geo in
+                    let trackWidth = max(geo.size.width, 1)
+                    let cardWidth: CGFloat = min(224, trackWidth)
+                    let cardHeight: CGFloat = cardWidth * 9 / 16
+                    let idealX = trackWidth * vm.scrubPreviewFraction - cardWidth / 2
+                    let clampedX = min(max(0, idealX), max(0, trackWidth - cardWidth))
+
+                    VStack(spacing: 5) {
+                        ZStack(alignment: .bottom) {
                             Group {
-                                if let cg = frame.image {
+                                if let cg = vm.seekPreviewImage {
                                     Image(decorative: cg, scale: 1.0)
                                         .resizable()
                                         .scaledToFill()
                                 } else {
-                                    Color.black.opacity(0.5)
+                                    Color(red: 0.08, green: 0.11, blue: 0.16)
                                 }
                             }
-                            .frame(width: frame.isCenter ? 128 : 88, height: frame.isCenter ? 72 : 50)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(frame.isCenter ? VidplayerTheme.accentPeach : Color.white.opacity(0.18), lineWidth: frame.isCenter ? 2 : 0.8)
-                            )
+                            .frame(width: cardWidth, height: cardHeight)
+                            .clipped()
+
+                            Text(VideoFormatting.duration(vm.scrubPreviewMs))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.black.opacity(0.80)))
+                                .padding(.bottom, 6)
+                        }
+                        .frame(width: cardWidth, height: cardHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5)
+                        )
+                        .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
+
+                        if let chapterTitle, !chapterTitle.isEmpty {
+                            Text(chapterTitle)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.black.opacity(0.78)))
+                                .frame(maxWidth: cardWidth)
                         }
                     }
-                    Text(VideoFormatting.duration(vm.scrubPreviewMs))
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(VidplayerTheme.accentPeach)
+                    .offset(x: clampedX)
                 }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.84)))
+                .frame(height: (chapterTitle?.isEmpty == false) ? 156 : 132)
+                .allowsHitTesting(false)
                 .transition(.opacity)
             }
 
