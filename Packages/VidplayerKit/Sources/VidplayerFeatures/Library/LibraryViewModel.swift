@@ -49,7 +49,10 @@ public final class LibraryViewModel {
     public private(set) var isSyncing = false
     public var inspectorVideo: VideoItem?
     public private(set) var duplicateGroups: [DuplicateGroup] = []
-    public private(set) var isScanningDuplicates = false
+    public private(set) var duplicateScanProgress = DuplicateScanProgress()
+    public var duplicateFilterKind: DuplicateMatchKind? = nil
+    public var selectedDuplicateIds: Set<String> = []
+    public var isScanningDuplicates: Bool { duplicateScanProgress.isScanning }
     public var isSelectionMode = false
     public var selectedVideoIds: Set<String> = []
 
@@ -199,7 +202,7 @@ public final class LibraryViewModel {
         }
 
         switch viewMode {
-        case .all:
+        case .all, .duplicates:
             break
         case .favorites:
             list = list.filter(\.isFavorite)
@@ -639,14 +642,71 @@ public final class LibraryViewModel {
         }
     }
 
+    public var filteredDuplicateGroups: [DuplicateGroup] {
+        guard let kind = duplicateFilterKind else { return duplicateGroups }
+        return duplicateGroups.filter { $0.kind == kind }
+    }
+
+    public var totalReclaimableBytes: Int64 {
+        duplicateGroups.reduce(0) { $0 + $1.reclaimableBytes }
+    }
+
+    public var selectedDuplicatesBytes: Int64 {
+        let byId = Dictionary(uniqueKeysWithValues: videos.map { ($0.id, $0) })
+        return selectedDuplicateIds.reduce(0) { $0 + max(0, byId[$1]?.sizeBytes ?? 0) }
+    }
+
     public func scanDuplicates() {
-        isScanningDuplicates = true
-        let snapshot = videos
-        Task {
-            let groups = await indexCoordinator.findPerceptualDuplicates(videos: snapshot)
+        let locked = lockedSourceIds
+        let snapshot = videos.filter { !locked.contains($0.sourceId) }
+        duplicateScanProgress = DuplicateScanProgress(
+            isScanning: true,
+            stageLabel: "Starting 3-tier duplicate scan…",
+            processed: 0,
+            total: snapshot.count
+        )
+        Task { [weak self] in
+            guard let self else { return }
+            let groups = await indexCoordinator.findPerceptualDuplicates(videos: snapshot) { [weak self] progress in
+                Task { @MainActor in
+                    self?.duplicateScanProgress = progress
+                }
+            }
             duplicateGroups = groups
-            isScanningDuplicates = false
+            duplicateScanProgress = DuplicateScanProgress(isScanning: false, stageLabel: "Done", processed: snapshot.count, total: snapshot.count)
+            // Pre-select ONLY 100% SHA-256 exact duplicate extras by default for safety
+            var autoSelected: Set<String> = []
+            for group in groups where group.kind == .exactHash {
+                for v in group.videos where v.id != group.recommendedKeeperId {
+                    autoSelected.insert(v.id)
+                }
+            }
+            selectedDuplicateIds = autoSelected
         }
+    }
+
+    public func selectAllExactDuplicates() {
+        var next = selectedDuplicateIds
+        for group in duplicateGroups where group.kind == .exactHash {
+            for v in group.videos where v.id != group.recommendedKeeperId {
+                next.insert(v.id)
+            }
+        }
+        selectedDuplicateIds = next
+    }
+
+    public func toggleDuplicateSelection(_ videoId: String) {
+        if selectedDuplicateIds.contains(videoId) {
+            selectedDuplicateIds.remove(videoId)
+        } else {
+            selectedDuplicateIds.insert(videoId)
+        }
+    }
+
+    public func requestTrashSelectedDuplicates() {
+        let ids = selectedDuplicateIds
+        guard !ids.isEmpty else { return }
+        pendingTrashVideos = videos.filter { ids.contains($0.id) }
     }
 
     public func toggleSelectionMode() {
@@ -715,6 +775,10 @@ public final class LibraryViewModel {
                 await indexCoordinator.refreshState()
                 isSelectionMode = false
                 selectedVideoIds.removeAll()
+                selectedDuplicateIds.subtract(targets.map(\.id))
+                if !duplicateGroups.isEmpty {
+                    scanDuplicates()
+                }
                 onToast?("Moved \(trashedCount) video\(trashedCount == 1 ? "" : "s") to Trash")
             } else {
                 onToast?("Could not move selected file(s) to Trash")

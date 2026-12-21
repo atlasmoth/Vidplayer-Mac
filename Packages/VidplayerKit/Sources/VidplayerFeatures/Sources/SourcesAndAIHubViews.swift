@@ -176,83 +176,9 @@ public struct SourcesSheetView: View {
     }
 
     private func duplicatesTab(vm: LibraryViewModel) -> some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("Uses on-device visual embeddings (≥ 96% similarity) to catch re-encodes and identical clips.")
-                    .font(.caption)
-                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
-                Spacer()
-                Button {
-                    vm.scanDuplicates()
-                } label: {
-                    if vm.isScanningDuplicates {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Scan Library", systemImage: "sparkles")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(VidplayerTheme.aiPeriwinkle)
-                .foregroundStyle(.black)
-                .disabled(vm.isScanningDuplicates)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-
-            if vm.duplicateGroups.isEmpty {
-                Spacer()
-                ExpressiveEmptyCard(
-                    systemImage: "square.on.square.dashed",
-                    title: "No perceptual duplicates found",
-                    message: "Enable AI Search indexing, then click Scan Library to discover duplicate or re-encoded videos."
-                )
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(vm.duplicateGroups) { group in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(group.isExactByteMatch ? "Exact Size Match" : "Perceptual Match")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(VidplayerTheme.aiPeriwinkle)
-                                    Text("· \(Int((group.similarity * 100).rounded()))% similar")
-                                        .font(.caption)
-                                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
-                                    Spacer()
-                                }
-                                ForEach(group.videos) { v in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(v.title)
-                                                .font(.callout.weight(.medium))
-                                                .foregroundStyle(VidplayerTheme.onSurface)
-                                                .lineLimit(1)
-                                            Text("\(VideoFormatting.bytes(v.sizeBytes)) · \(v.relativePath)")
-                                                .font(.caption2)
-                                                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Button("Reveal") {
-                                            if let url = v.url {
-                                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                                            }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                    }
-                                }
-                            }
-                            .padding(14)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(VidplayerTheme.surfaceLow))
-                            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(VidplayerTheme.hairline))
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 16)
-                }
-            }
+        ScrollView {
+            DuplicatesView(container: container)
+                .padding(20)
         }
     }
 

@@ -411,7 +411,9 @@ public struct LibraryShellView: View {
                                 continueWatchingSection(vm: vm)
                             }
 
-                            if vm.viewMode == .folders && vm.selectedFolderPath == nil && !vm.hasActiveSearch {
+                            if vm.viewMode == .duplicates {
+                                DuplicatesView(container: container)
+                            } else if vm.viewMode == .folders && vm.selectedFolderPath == nil && !vm.hasActiveSearch {
                                 foldersGrid(vm: vm)
                             } else if vm.viewMode == .playlists && vm.selectedPlaylistId == nil && !vm.hasActiveSearch {
                                 playlistsGrid(vm: vm)
