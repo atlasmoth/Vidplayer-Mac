@@ -11,6 +11,7 @@ public enum SubtitleParser {
 
     public static func parse(text: String) -> [SubtitleCue] {
         let normalized = text
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let blocks = normalized.components(separatedBy: "\n\n")
@@ -25,9 +26,12 @@ public enum SubtitleParser {
             guard !lines.isEmpty else { continue }
             guard let timingIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
             let timingParts = lines[timingIdx].components(separatedBy: "-->")
+            let endRaw = timingParts.count >= 2
+                ? (timingParts[1].trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) ?? timingParts[1])
+                : ""
             guard timingParts.count >= 2,
                   let startMs = parseTimestamp(timingParts[0]),
-                  let endMs = parseTimestamp(timingParts[1].split(separator: " ").first.map(String.init) ?? timingParts[1])
+                  let endMs = parseTimestamp(endRaw)
             else { continue }
 
             let bodyLines = lines.dropFirst(timingIdx + 1)
@@ -42,18 +46,30 @@ public enum SubtitleParser {
     }
 
     public static func activeCue(in cues: [SubtitleCue], atMs positionMs: Int64) -> SubtitleCue? {
-        guard !cues.isEmpty else { return nil }
+        guard !cues.isEmpty, positionMs >= 0 else { return nil }
         var lo = 0
         var hi = cues.count - 1
+        var lastStartBefore = -1
         while lo <= hi {
-            let mid = (lo + hi) / 2
+            let mid = lo + (hi - lo) / 2
             let cue = cues[mid]
             if positionMs < cue.startMs {
                 hi = mid - 1
-            } else if positionMs > cue.endMs {
-                lo = mid + 1
             } else {
-                return cue
+                lastStartBefore = mid
+                if positionMs <= cue.endMs {
+                    return cue
+                }
+                lo = mid + 1
+            }
+        }
+        if lastStartBefore >= 0 {
+            let lower = max(0, lastStartBefore - 6)
+            for idx in stride(from: lastStartBefore, through: lower, by: -1) {
+                let cue = cues[idx]
+                if positionMs >= cue.startMs && positionMs <= cue.endMs {
+                    return cue
+                }
             }
         }
         return nil
@@ -95,7 +111,9 @@ public enum SubtitleParser {
             minutes = m
             secPart = String(parts[1])
         }
-        guard let seconds = Double(secPart) else { return nil }
+        guard hours >= 0, hours <= 1_000, minutes >= 0, minutes < 600,
+              let seconds = Double(secPart), seconds.isFinite, seconds >= 0, seconds < 3_600
+        else { return nil }
         return (hours * 3_600 + minutes * 60) * 1_000 + Int64((seconds * 1_000.0).rounded())
     }
 
