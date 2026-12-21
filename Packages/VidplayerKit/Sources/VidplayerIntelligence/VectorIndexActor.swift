@@ -400,6 +400,58 @@ public actor VectorIndexActor {
         }.sorted { $0.similarity > $1.similarity }
     }
 
+    /// Detects shorter clips whose indexed scene frames are contained inside a longer video.
+    public func findContainedClipPairs(
+        durationsByVideoId: [String: Int64],
+        minFrameSimilarity: Float = 0.94,
+        minContainmentFraction: Double = 0.78
+    ) -> [(longerVideoId: String, shorterVideoId: String, similarity: Float)] {
+        var scenesByVideo: [String: [Int]] = [:]
+        for rec in records where rec.kind == .deepSceneFrame && durationsByVideoId[rec.videoId] != nil {
+            scenesByVideo[rec.videoId, default: []].append(rec.offset)
+        }
+        let candidates = scenesByVideo.filter { $0.value.count >= 2 }
+        guard candidates.count >= 2 else { return [] }
+
+        let sortedByDuration = candidates.keys.sorted {
+            (durationsByVideoId[$0] ?? 0) > (durationsByVideoId[$1] ?? 0)
+        }
+
+        var pairs: [(String, String, Float)] = []
+        for i in 0 ..< sortedByDuration.count {
+            let longId = sortedByDuration[i]
+            let longDur = durationsByVideoId[longId] ?? 0
+            guard longDur >= 10_000, let longOffsets = candidates[longId] else { continue }
+
+            for j in (i + 1) ..< sortedByDuration.count {
+                let shortId = sortedByDuration[j]
+                let shortDur = durationsByVideoId[shortId] ?? 0
+                guard shortDur >= 2_000, Double(shortDur) <= Double(longDur) * 0.78,
+                      let shortOffsets = candidates[shortId]
+                else { continue }
+
+                var matched = 0
+                var simSum: Float = 0
+                for sOff in shortOffsets {
+                    var best: Float = -1
+                    for lOff in longOffsets {
+                        let sim = cosineAt(offsetA: sOff, offsetB: lOff)
+                        if sim > best { best = sim }
+                    }
+                    if best >= minFrameSimilarity {
+                        matched += 1
+                        simSum += best
+                    }
+                }
+                let frac = Double(matched) / Double(shortOffsets.count)
+                if frac >= minContainmentFraction && matched >= 2 {
+                    pairs.append((longId, shortId, simSum / Float(matched)))
+                }
+            }
+        }
+        return pairs
+    }
+
     public static func isValidVector(_ v: [Float]) -> Bool {
         guard v.count == Self.dimension else { return false }
         var sumSq: Float = 0
