@@ -1,0 +1,33 @@
+{
+  "originHash" : "b2152240bc1089f2185aefaafa60371ccf71ad65ed584a69c4edc92bc31ff0c7",
+  "pins" : [
+    {
+      "identity" : "clipstral-coreai",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/harshav167/clipstral-coreai.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "540898f11d8f9549375445c137dc8e61caf639d0"
+      }
+    },
+    {
+      "identity" : "mpvkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mpvkit/MPVKit.git",
+      "state" : {
+        "revision" : "a92e5605ec66108cb9d11ec8e5d9165feba0b255",
+        "version" : "1.1.1"
+      }
+    },
+    {
+      "identity" : "swift-argument-parser",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-argument-parser",
+      "state" : {
+        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
+        "version" : "1.8.2"
+      }
+    }
+  ],
+  "version" : 3
+}

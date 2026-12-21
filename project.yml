@@ -1,0 +1,58 @@
+name: Vidplayer
+options:
+  bundleIdPrefix: ebuka.vidplayer
+  deploymentTarget:
+    macOS: "27.0"
+  xcodeVersion: "27.3"
+  createIntermediateGroups: true
+packages:
+  VidplayerKit:
+    path: Packages/VidplayerKit
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+targets:
+  Vidplayer:
+    type: application
+    platform: macOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: VidplayerApp
+    info:
+      path: VidplayerApp/Info.plist
+    entitlements:
+      path: VidplayerApp/Vidplayer.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ebuka.vidplayer.mac
+        PRODUCT_NAME: Vidplayer
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - package: VidplayerKit
+        product: VidplayerModels
+      - package: VidplayerKit
+        product: VidplayerDesignSystem
+      - package: VidplayerKit
+        product: VidplayerPlatform
+      - package: VidplayerKit
+        product: VidplayerData
+      - package: VidplayerKit
+        product: VidplayerPlayback
+      - package: VidplayerKit
+        product: VidplayerIntelligence
+      - package: VidplayerKit
+        product: VidplayerFeatures
+schemes:
+  Vidplayer:
+    build:
+      targets:
+        Vidplayer: all
+    run:
+      config: Debug

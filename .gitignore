@@ -1,0 +1,17 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+Vidplayer.xcodeproj/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+xcuserdata/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.aimodel
+*.onnx
+*.bin
+*.mlmodelc
