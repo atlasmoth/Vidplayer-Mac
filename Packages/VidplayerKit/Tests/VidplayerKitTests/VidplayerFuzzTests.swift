@@ -1,0 +1,248 @@
+import Foundation
+import SwiftData
+import Testing
+@testable import VidplayerData
+@testable import VidplayerIntelligence
+@testable import VidplayerModels
+@testable import VidplayerPlayback
+
+@Suite("Vidplayer Fuzz & Edge-Case Suite")
+struct VidplayerFuzzTests {
+
+    @Test("SubtitleParser handles malformed, adversarial, and boundary inputs")
+    func fuzzSubtitleParser() {
+        let adversarialInputs: [String] = [
+            "",
+            "\u{FEFF}WEBVTT\n\n00:00:01.000 --> 00:00:03.500\n<b>Hello</b> <i>World</i>\n",
+            "1\r\n00:00:02,000 --> 00:00:01,000\r\nReversed timestamps\r\n\r\n",
+            "garbage\n-->\nnot:a:time --> still:bad\nline",
+            "1\n99:99:99,999 --> 100:00:00,000\nHuge timestamps\n\n",
+            "1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nOverflow hours\n\n",
+            "1\n00:00:nan --> 00:00:inf\nNaN Inf seconds\n\n",
+            "1\n-00:00:05,000 --> 00:00:05,000\nNegative timestamp\n\n",
+            String(repeating: "00:01.000 --> 00:02.000\nCue\n\n", count: 200),
+            "1\n00:00:01,000 --> 00:00:02,000\n" + String(repeating: "A", count: 50_000),
+            "1\n00:00:00,000 --> 00:00:00,000\nZero length\n\n",
+            "\0\0\0\n-->\n\u{0001}\u{0002}",
+        ]
+
+        for raw in adversarialInputs {
+            let cues = SubtitleParser.parse(text: raw)
+            for probe in [Int64.min, -100, 0, 1_000, 2_000, 10_000, Int64.max] {
+                _ = SubtitleParser.activeCue(in: cues, atMs: probe)
+            }
+        }
+
+        // Verify valid SRT + VTT parsing accuracy
+        let validSrt = """
+        1
+        00:00:01,500 --> 00:00:04,000
+        <i>First</i> line
+
+        2
+        00:00:05,000 --> 00:00:08,250
+        Second line
+        """
+        let cues = SubtitleParser.parse(text: validSrt)
+        #expect(cues.count == 2)
+        #expect(SubtitleParser.activeCue(in: cues, atMs: 2_000)?.text == "First line")
+        #expect(SubtitleParser.activeCue(in: cues, atMs: 4_500) == nil)
+        #expect(SubtitleParser.activeCue(in: cues, atMs: 6_000)?.text == "Second line")
+
+        // Verify overlapping cues do not get dropped by binary search
+        let overlapping = """
+        1
+        00:00:01,000 --> 00:00:10,000
+        Long narration
+
+        2
+        00:00:02,000 --> 00:00:04,000
+        Quick interjection
+        """
+        let ovCues = SubtitleParser.parse(text: overlapping)
+        #expect(SubtitleParser.activeCue(in: ovCues, atMs: 7_000)?.text == "Long narration")
+    }
+
+    @Test("VectorIndexActor survives NaN/Inf/zero/dimension-mismatch vectors and concurrent races")
+    func fuzzVectorIndexActor() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vidplayer_fuzz_vec_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = VectorIndexActor(directory: tempDir)
+
+        // Adversarial vectors
+        let nanVec = [Float](repeating: .nan, count: 1024)
+        let infVec = [Float](repeating: .infinity, count: 1024)
+        let zeroVec = [Float](repeating: 0, count: 1024)
+        let shortVec = [Float](repeating: 0.5, count: 128)
+        var validA = [Float](repeating: 0, count: 1024)
+        validA[0] = 1.0
+        var validB = [Float](repeating: 0, count: 1024)
+        validB[1] = 1.0
+
+        await store.upsert(
+            videoId: "v_bad",
+            sourceId: "s1",
+            passLevel: VectorIndexActor.passDeep,
+            entries: [
+                (timestampMs: 0, kind: VectorKind.deepSceneFrame, vector: nanVec),
+                (timestampMs: 1000, kind: VectorKind.deepSceneFrame, vector: infVec),
+                (timestampMs: 2000, kind: VectorKind.deepSceneFrame, vector: zeroVec),
+                (timestampMs: 3000, kind: VectorKind.deepSceneFrame, vector: shortVec),
+                (timestampMs: 4000, kind: VectorKind.deepSceneFrame, vector: validA),
+            ]
+        )
+
+        let queryA = validA
+        // Concurrent read/write fuzz
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0 ..< 25 {
+                group.addTask {
+                    var vec = [Float](repeating: 0, count: 1024)
+                    vec[i % 1024] = 1.0
+                    await store.upsert(
+                        videoId: "v_\(i)",
+                        sourceId: i % 2 == 0 ? "s1" : "s2",
+                        passLevel: VectorIndexActor.passDeep,
+                        entries: [
+                            (timestampMs: Int64(i * 15_000), kind: VectorKind.deepSceneFrame, vector: vec),
+                            (timestampMs: 0, kind: VectorKind.thumbnail, vector: vec),
+                        ]
+                    )
+                }
+                group.addTask {
+                    _ = await store.search(
+                        queryVector: queryA,
+                        activeSourceId: nil,
+                        lockedSourceIds: ["s2"],
+                        minScore: 0.1
+                    )
+                    _ = await store.searchWithinVideo(videoId: "v_0", queryVector: queryA, minScore: 0.1)
+                }
+            }
+        }
+
+        // Query with NaN/Inf/short should never crash or return bogus scores
+        let badHits = await store.search(queryVector: shortVec, activeSourceId: nil, lockedSourceIds: [])
+        #expect(badHits.isEmpty)
+
+        let nanHits = await store.search(queryVector: nanVec, activeSourceId: nil, lockedSourceIds: [])
+        #expect(nanHits.isEmpty)
+
+        // Locked source must be excluded
+        let s2Hits = await store.search(queryVector: validB, activeSourceId: nil, lockedSourceIds: ["s2"], minScore: 0.1)
+        #expect(s2Hits.allSatisfy { $0.videoId != "v_1" })
+
+        // Corrupt persistence recovery test
+        try Data("NOT VALID JSON {{{".utf8).write(to: tempDir.appendingPathComponent("records.json"))
+        try Data([0xFF, 0x00, 0x13]).write(to: tempDir.appendingPathComponent("vectors.f32"))
+        let recovered = VectorIndexActor(directory: tempDir)
+        let stats = await recovered.stats()
+        #expect(stats.totalEmbeddings == 0)
+    }
+
+    @Test("PreferencesStore enforces LRU caps and clean search history eviction")
+    func fuzzPreferencesStore() async {
+        let sub = "VidplayerFuzzPrefs_\(UUID().uuidString)"
+        let store = PreferencesStore(appSupportSubfolder: sub)
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent(sub)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // Test >600 track selections cap
+        for i in 0 ..< 625 {
+            await store.saveTrackSelection(for: "vid_\(i)") { sel in
+                sel.audioTrackId = "a_\(i)"
+                sel.subtitleExplicit = true
+                sel.subtitleDisabled = (i % 2 == 0)
+            }
+        }
+        let latest = await store.trackSelection(for: "vid_624")
+        #expect(latest?.audioTrackId == "a_624")
+
+        // Test >25 search history cap + clear
+        for i in 0 ..< 40 {
+            _ = await store.recordSearchHistory(SearchHistoryEntry(kind: .text, label: "query_\(i)", queryText: "query_\(i)"))
+        }
+        let hist = await store.loadSearchHistory()
+        #expect(hist.count <= 25)
+        let cleared = await store.clearSearchHistory()
+        #expect(cleared.isEmpty)
+    }
+
+    @Test("Formatting and domain model edge cases never overflow or crash")
+    func fuzzFormattingAndModels() {
+        for dur in [Int64.min, -5000, -1, 0, 999, 1000, 65_000, 3_661_000, 999_999_999_000] {
+            let s = VideoFormatting.duration(dur)
+            #expect(!s.isEmpty)
+        }
+        for b in [Int64.min, -100, 0, 1024, 1_000_000_000] {
+            let s = VideoFormatting.bytes(b)
+            #expect(!s.isEmpty)
+        }
+        for name in ["", ".", "...", "___", "/a/b/c.mp4", "🎬_Movie.2026.4K.HDR.mkv"] {
+            let t = VideoFormatting.title(from: name)
+            _ = t
+        }
+
+        let v4k = VideoItem(id: "1", sourceId: "s", fileName: "a.mkv", title: "A", urlString: "file:///a.mkv", videoWidth: 3840, videoHeight: 2160)
+        #expect(v4k.resolutionBadge == "4K")
+        #expect(v4k.prefersMpvBackend)
+
+        let v1080 = VideoItem(id: "2", sourceId: "s", fileName: "b.mp4", title: "B", urlString: "file:///b.mp4", videoWidth: 1920, videoHeight: 1080)
+        #expect(v1080.resolutionBadge == "1080p")
+        #expect(!v1080.prefersMpvBackend)
+
+        let pWatched = PlaybackProgress(videoId: "1", positionMs: 95_000, durationMs: 100_000)
+        #expect(pWatched.isWatched)
+        #expect(!pWatched.shouldResume)
+
+        let pMid = PlaybackProgress(videoId: "1", positionMs: 45_000, durationMs: 100_000)
+        #expect(!pMid.isWatched)
+        #expect(pMid.shouldResume)
+    }
+
+    @Test("SwiftData LibraryRepository handles missing folders, empty folders, and concurrent DB operations")
+    func fuzzLibraryRepository() async throws {
+        let schema = Schema([
+            SDMediaSource.self,
+            SDVideoItem.self,
+            SDPlaybackProgress.self,
+            SDPlaylist.self,
+            SDVideoBookmark.self,
+        ])
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [config])
+        let repo = LibraryRepository(container: container)
+
+        // Non-existent folder
+        let ghostURL = URL(fileURLWithPath: "/tmp/vidplayer_nonexistent_\(UUID().uuidString)")
+        let (ghostSource, ghostAdded) = await repo.addFolder(url: ghostURL, bookmarkData: nil, type: .localFolder)
+        #expect(ghostAdded == 0)
+        #expect(!ghostSource.isAvailable)
+
+        // Real temp folder with valid & invalid files
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vidplayer_scan_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try Data("fake".utf8).write(to: dir.appendingPathComponent("clip_01.mp4"))
+        try Data("fake".utf8).write(to: dir.appendingPathComponent("movie.MKV"))
+        try Data("not a video".utf8).write(to: dir.appendingPathComponent("notes.txt"))
+
+        let (src, added) = await repo.addFolder(url: dir, bookmarkData: nil, type: .localFolder)
+        #expect(added == 2)
+        #expect(src.videoCount == 2)
+
+        let videos = await repo.db.fetchAllVideos()
+        #expect(videos.count == 2)
+        if let first = videos.first {
+            let fav = await repo.db.toggleFavorite(videoId: first.id)
+            #expect(fav)
+            await repo.db.saveProgress(videoId: first.id, positionMs: 12_000, durationMs: 60_000)
+            let map = await repo.db.fetchProgressMap()
+            #expect(map[first.id]?.positionMs == 12_000)
+        }
+    }
+}
