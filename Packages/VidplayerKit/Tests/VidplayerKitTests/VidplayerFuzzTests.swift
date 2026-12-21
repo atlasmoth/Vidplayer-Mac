@@ -245,4 +245,61 @@ struct VidplayerFuzzTests {
             #expect(map[first.id]?.positionMs == 12_000)
         }
     }
+
+    @Test("DuplicateFinderService detects exact partial SHA-256 copies, rejects middle-byte diffs, ranks quality, and guards durations")
+    func fuzzDuplicateFinderService() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vidplayer_dupe_fuzz_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build two 300 KB identical files and one 300 KB file differing ONLY by 1 byte in the middle
+        var payload = Data(count: 300_000)
+        for i in 0 ..< payload.count { payload[i] = UInt8(i & 0xFF) }
+        var diffPayload = payload
+        diffPayload[150_000] ^= 0xFF
+
+        let f1 = dir.appendingPathComponent("copy_a.mp4")
+        let f2 = dir.appendingPathComponent("copy_b.mp4")
+        let f3 = dir.appendingPathComponent("different_mid.mp4")
+        let empty = dir.appendingPathComponent("empty.mp4")
+        try payload.write(to: f1)
+        try payload.write(to: f2)
+        try diffPayload.write(to: f3)
+        try Data().write(to: empty)
+
+        let h1 = DuplicateFinderService.partialSHA256(url: f1)
+        let h2 = DuplicateFinderService.partialSHA256(url: f2)
+        let h3 = DuplicateFinderService.partialSHA256(url: f3)
+        #expect(h1 != nil && h1 == h2)
+        #expect(h1 != h3)
+        #expect(DuplicateFinderService.partialSHA256(url: empty) == nil)
+        #expect(DuplicateFinderService.partialSHA256(url: dir.appendingPathComponent("missing.mp4")) == nil)
+
+        // Duration compatibility guard prevents short teaser matching full movie
+        #expect(DuplicateFinderService.durationsAreCompatible(120_000, 122_000))
+        #expect(!DuplicateFinderService.durationsAreCompatible(10_000, 120_000))
+
+        // Quality ranking prefers 4K HDR over 1080p SDR
+        let low = VideoItem(id: "low", sourceId: "s", fileName: "a.mp4", title: "A", urlString: f1.absoluteString, sizeBytes: 300_000, durationMs: 60_000, videoWidth: 1920, videoHeight: 1080, isHDR: false)
+        let high = VideoItem(id: "high", sourceId: "s", fileName: "b.mp4", title: "B", urlString: f2.absoluteString, sizeBytes: 300_000, durationMs: 60_000, videoWidth: 3840, videoHeight: 2160, isHDR: true)
+        let diff = VideoItem(id: "diff", sourceId: "s", fileName: "c.mp4", title: "C", urlString: f3.absoluteString, sizeBytes: 300_000, durationMs: 60_000, videoWidth: 1920, videoHeight: 1080, isHDR: false)
+        let ranked = DuplicateFinderService.rankBestFirst([low, high])
+        #expect(ranked.first?.id == "high")
+
+        // End-to-end Tier 1 exact duplicate scan
+        let vecDir = dir.appendingPathComponent("vecs", isDirectory: true)
+        let store = VectorIndexActor(directory: vecDir)
+        let finder = DuplicateFinderService(vectorStore: store)
+        let groups = await finder.scan(videos: [low, high, diff]) { _ in }
+        #expect(groups.count == 1)
+        #expect(groups.first?.kind == .exactHash)
+        #expect(groups.first?.recommendedKeeperId == "high")
+        #expect(groups.first?.videos.count == 2)
+        #expect(groups.first?.reclaimableBytes == 300_000)
+
+        // dHash Hamming sanity
+        #expect(DuplicateFinderService.hammingDistance(0xFFFFFFFFFFFFFFFF, 0) == 64)
+        #expect(DuplicateFinderService.fingerprintSimilarity([0x1234], [0x1234]) == 1.0)
+    }
 }
