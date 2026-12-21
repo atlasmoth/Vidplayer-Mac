@@ -246,13 +246,23 @@ public actor ClipstralEngine {
 
     public func embedImage(_ image: CGImage, size: Int = 336, variantID: String = defaultVariantID, preferANE: Bool = false) async throws -> [Float] {
         let model = try await ensureLoaded(variantID: variantID, preferANE: preferANE)
-        return try await model.embed(image: image, size: size, transform: .keepRatio, resampler: .area)
+        let transform: ClipstralTransform = loadedUseANE ? .centerCrop : .keepRatio
+        let effectiveSize = loadedUseANE ? Self.nearestANEBucketSize(size) : size
+        return try await model.embed(image: image, size: effectiveSize, transform: transform, resampler: .area)
     }
 
     public func embedImages(_ images: [CGImage], size: Int = 336, variantID: String = defaultVariantID, preferANE: Bool = false) async throws -> [[Float]] {
         guard !images.isEmpty else { return [] }
         let model = try await ensureLoaded(variantID: variantID, preferANE: preferANE)
-        return try await model.embed(images: images, size: size, transform: .keepRatio, resampler: .area)
+        let transform: ClipstralTransform = loadedUseANE ? .centerCrop : .keepRatio
+        let effectiveSize = loadedUseANE ? Self.nearestANEBucketSize(size) : size
+        return try await model.embed(images: images, size: effectiveSize, transform: transform, resampler: .area)
+    }
+
+    public nonisolated static func nearestANEBucketSize(_ requested: Int) -> Int {
+        if requested <= 280 { return 224 }
+        if requested <= 392 { return 336 }
+        return 448
     }
 
     public func embedVideoClip(url: URL, frameCount: Int = 16, size: Int = 224, variantID: String = defaultVariantID, preferANE: Bool = false) async throws -> [Float] {

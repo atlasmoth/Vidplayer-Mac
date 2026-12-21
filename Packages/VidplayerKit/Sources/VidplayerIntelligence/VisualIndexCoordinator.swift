@@ -182,7 +182,7 @@ public final class VisualIndexCoordinator {
                                         await repository.ensureThumbnail(for: video).thumbnailPath
                                     }
                                     guard let thumbPath else { return (i, nil) }
-                                    return (i, Self.loadScaledCGImage(path: thumbPath, maxPixelSize: 320))
+                                    return (i, Self.loadScaledCGImage(path: thumbPath, maxPixelSize: 336))
                                 }
                             }
                             for await (idx, cg) in group {
@@ -194,7 +194,7 @@ public final class VisualIndexCoordinator {
                         let orderedThumbImages = orderedThumbIndices.compactMap { thumbCGs[$0] }
                         let imgVecs = (try? await engine.embedImages(
                             orderedThumbImages,
-                            size: 224,
+                            size: 336,
                             variantID: prefs.clipstralVariantID,
                             preferANE: prefs.preferNeuralEngineVision
                         )) ?? []
@@ -276,15 +276,15 @@ public final class VisualIndexCoordinator {
                         Task { await decodedBuffer.finish() }
                     }
 
-                    // Consumer pool: GPU worker + optional parallel Apple Neural Engine worker
+                    // Consumer pool: GPU worker (dynamic keepRatio 336px) + optional parallel ANE worker (static centerCrop 336px)
                     let workerActors: [(MistralMultimodalEmbed, Bool)] = if let aneActor {
-                        [(gpuActor, true), (aneActor, false)]
+                        [(gpuActor, false), (aneActor, true)]
                     } else {
-                        [(gpuActor, true)]
+                        [(gpuActor, false)]
                     }
 
                     try await withThrowingTaskGroup(of: Void.self) { consumerGroup in
-                        for (visionActor, supportsTemporal) in workerActors {
+                        for (visionActor, isANEWorker) in workerActors {
                             consumerGroup.addTask { [weak self, vectorStore] in
                                 while let (video, sampledFrames) = await decodedBuffer.pop() {
                                     try Task.checkCancellation()
@@ -310,12 +310,25 @@ public final class VisualIndexCoordinator {
 
                                     if !sampledFrames.isEmpty {
                                         let frameImages = sampledFrames.map(\.1)
-                                        if let frameVecs = try? await visionActor.embed(
+                                        // ANE requires exact static square/widescreen buckets (336x336 via centerCrop);
+                                        // GPU supports arbitrary aspect ratios at 336px (84 tokens on 16:9). Fallback to GPU if ANE errors.
+                                        let primaryTransform: ClipstralTransform = isANEWorker ? .centerCrop : .keepRatio
+                                        var frameVecs = try? await visionActor.embed(
                                             images: frameImages,
-                                            size: 224,
-                                            transform: .keepRatio,
+                                            size: 336,
+                                            transform: primaryTransform,
                                             resampler: .area
-                                        ) {
+                                        )
+                                        if frameVecs == nil && isANEWorker {
+                                            frameVecs = try? await gpuActor.embed(
+                                                images: frameImages,
+                                                size: 336,
+                                                transform: .keepRatio,
+                                                resampler: .area
+                                            )
+                                        }
+
+                                        if let frameVecs {
                                             var acceptedVisuals: [[Float]] = []
                                             var lastAccepted: [Float]?
                                             for (fIdx, vec) in frameVecs.enumerated() where fIdx < sampledFrames.count {
@@ -328,7 +341,7 @@ public final class VisualIndexCoordinator {
                                             }
 
                                             // Deep density runs full temporal transformer on GPU; Fast/Balanced pool scene vectors in 0.01ms!
-                                            if runTemporalTower && supportsTemporal && frameImages.count >= 2 {
+                                            if runTemporalTower && !isANEWorker && frameImages.count >= 2 {
                                                 let clipFrames = Self.selectUniformSubset(frameImages, maxCount: 16)
                                                 if let clipVec = try? await gpuActor.embed(
                                                     videoFrames: clipFrames,
@@ -398,7 +411,8 @@ public final class VisualIndexCoordinator {
             queryVector: vec,
             activeSourceId: activeSourceId,
             lockedSourceIds: lockedSourceIds,
-            minScore: 0.22
+            queryIsText: true,
+            minScore: 0.15
         )
     }
 
@@ -413,7 +427,7 @@ public final class VisualIndexCoordinator {
             variantID: prefs.clipstralVariantID,
             preferANE: prefs.preferNeuralEngineVision
         ) else { return [] }
-        return await vectorStore.searchWithinVideo(videoId: videoId, queryVector: vec, minScore: 0.20, limit: 20)
+        return await vectorStore.searchWithinVideo(videoId: videoId, queryVector: vec, minScore: 0.14, limit: 20)
     }
 
     public func searchByImage(
@@ -437,7 +451,8 @@ public final class VisualIndexCoordinator {
             activeSourceId: activeSourceId,
             lockedSourceIds: lockedSourceIds,
             excludeVideoId: excludeVideoId,
-            minScore: 0.26
+            queryIsText: false,
+            minScore: 0.32
         )
     }
 
@@ -462,7 +477,8 @@ public final class VisualIndexCoordinator {
                 activeSourceId: activeSourceId,
                 lockedSourceIds: lockedSourceIds,
                 excludeVideoId: video.id,
-                minScore: 0.28
+                queryIsText: false,
+                minScore: 0.34
             )
         }
         if let thumb = video.thumbnailPath, let cg = loadCGImage(path: thumb) {
@@ -556,8 +572,8 @@ public final class VisualIndexCoordinator {
         let count = max(2, min(maxCount, Int(ceil(totalSecs / 10.0))))
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        // Decode straight to 224px (3x fewer pixels for ImagePreprocessor than 384px!)
-        generator.maximumSize = CGSize(width: 224, height: 224)
+        // Decode at 336px so 16:9 frames get 336x196 = 84 merged visual tokens (matching Clipstral's high-accuracy Flickr8k regime)
+        generator.maximumSize = CGSize(width: 336, height: 336)
         // Instant I-frame snapping (avoids decoding entire P/B-frame GOPs per timestamp!)
         generator.requestedTimeToleranceBefore = .positiveInfinity
         generator.requestedTimeToleranceAfter = .positiveInfinity
@@ -575,9 +591,9 @@ public final class VisualIndexCoordinator {
         for await result in generator.images(for: times) {
             if Task.isCancelled { break }
             if let img = try? result.image {
-                // 50-microsecond CPU dHash pre-filter drops near-identical static frames BEFORE GPU inference
+                // Conservative 50us CPU dHash pre-filter drops nearly-identical static frames (>=93.8% bit match) before GPU
                 if let hash = DuplicateFinderService.dHash(img) {
-                    if let prev = lastHash, DuplicateFinderService.hammingDistance(prev, hash) <= 6, !results.isEmpty {
+                    if let prev = lastHash, DuplicateFinderService.hammingDistance(prev, hash) <= 4, !results.isEmpty {
                         continue
                     }
                     lastHash = hash
