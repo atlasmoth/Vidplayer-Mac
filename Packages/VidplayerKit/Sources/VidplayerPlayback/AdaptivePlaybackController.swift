@@ -22,7 +22,11 @@ public final class AdaptivePlaybackController {
     public private(set) var subtitleTracks: [SubtitleTrackOption] = []
     public private(set) var subtitlesDisabled = true
     public private(set) var activeSubtitleText: String?
+    public private(set) var secondarySubtitleText: String?
+    public private(set) var activeSubtitleCues: [SubtitleCue] = []
     public private(set) var ambientGlow: AmbientGlowPalette = .defaultWarm
+    public private(set) var isPiPActive = false
+    public private(set) var isTempSpeedBoostActive = false
 
     public var onEnded: (() -> Void)?
     public var onSubtitleCueChanged: ((String) -> Void)?
@@ -31,16 +35,20 @@ public final class AdaptivePlaybackController {
     private var pendingSeekTargetMs: Int64 = -1
     private var pendingSeekExpiresAt: Date = .distantPast
     private var currentRate: Double = 1.0
+    private var rateBeforeBoost: Double = 1.0
     private var currentVolume: Float = 1.0
     private var currentMuted: Bool = false
     private var audioDuckedForDub: Bool = false
     private var subtitleDelayMs: Int64 = 0
     private var lastSpokenCue: String = ""
     private var glowSampleTick: Int = 0
+    private var loadedExternalCues: [SubtitleCue] = []
+    private var currentVideoURL: URL?
 
     public init() {
         avBackend.onPlaybackEnded = { [weak self] in self?.onEnded?() }
         mpvBackend.onPlaybackEnded = { [weak self] in self?.onEnded?() }
+        avBackend.onPiPStateChanged = { [weak self] active in self?.isPiPActive = active }
         startTicker()
     }
 
@@ -53,14 +61,19 @@ public final class AdaptivePlaybackController {
         restoredTrackSelection: VideoTrackSelection?
     ) async {
         guard let url = video.url else { return }
+        currentVideoURL = url
         pendingSeekTargetMs = -1
         currentRate = rate
         currentVolume = volume
         currentMuted = muted
         activeSubtitleText = nil
+        secondarySubtitleText = nil
+        activeSubtitleCues = []
+        loadedExternalCues = []
         lastSpokenCue = ""
 
-        let chosen: PlaybackBackendKind = video.prefersMpvBackend ? .libmpv : .avFoundation
+        let isNetworkNonHLS = !url.isFileURL && !url.pathExtension.lowercased().contains("m3u8") && !url.pathExtension.lowercased().contains("mp4")
+        let chosen: PlaybackBackendKind = (video.prefersMpvBackend || isNetworkNonHLS) ? .libmpv : .avFoundation
         if chosen != activeBackend {
             avBackend.stop()
             mpvBackend.stop()
@@ -151,10 +164,76 @@ public final class AdaptivePlaybackController {
     }
 
     public func setRate(_ rate: Double) {
-        currentRate = min(max(rate, 0.25), 3.0)
+        currentRate = min(max(rate, 0.25), 4.0)
         switch activeBackend {
         case .avFoundation: avBackend.setRate(currentRate)
         case .libmpv: mpvBackend.setRate(currentRate)
+        }
+    }
+
+    public func setTemporarySpeedBoost(_ active: Bool) {
+        if active && !isTempSpeedBoostActive {
+            rateBeforeBoost = currentRate
+            isTempSpeedBoostActive = true
+            setRate(max(2.0, currentRate * 2.0))
+        } else if !active && isTempSpeedBoostActive {
+            isTempSpeedBoostActive = false
+            setRate(rateBeforeBoost)
+        }
+    }
+
+    public var isPiPSupported: Bool {
+        activeBackend == .avFoundation && avBackend.isPiPSupported
+    }
+
+    public func toggleNativePiP() {
+        if activeBackend == .avFoundation {
+            avBackend.togglePiP()
+        }
+    }
+
+    public func setAudioOutputDevice(uid: String?) {
+        avBackend.setAudioOutputDevice(uid: uid)
+        mpvBackend.setAudioOutputDevice(uid: uid)
+    }
+
+    public func ensureMpvBackendForFilterIfNeeded() {
+        guard activeBackend != .libmpv, let url = currentVideoURL else { return }
+        let resumeMs = positionMs
+        let wasPlaying = isPlaying
+        avBackend.stop()
+        activeBackend = .libmpv
+        mpvBackend.load(url: url, startMs: resumeMs, rate: currentRate, volume: effectiveVolume(), muted: currentMuted)
+        if !wasPlaying {
+            mpvBackend.pause()
+        }
+    }
+
+    public func setGlslShader(preset: GlslShaderPreset, customURL: URL?) {
+        if preset != .none { ensureMpvBackendForFilterIfNeeded() }
+        if activeBackend == .libmpv {
+            mpvBackend.applyGlslShader(preset: preset, customURL: customURL)
+        }
+    }
+
+    public func setAspectCrop(_ mode: AspectCropMode) {
+        if mode != .none { ensureMpvBackendForFilterIfNeeded() }
+        if activeBackend == .libmpv {
+            mpvBackend.setAspectCrop(mode)
+        }
+    }
+
+    public func setDeinterlace(_ enabled: Bool) {
+        if enabled { ensureMpvBackendForFilterIfNeeded() }
+        if activeBackend == .libmpv {
+            mpvBackend.setDeinterlace(enabled)
+        }
+    }
+
+    public func inspectMediaStats() async -> MediaStatsSnapshot {
+        switch activeBackend {
+        case .avFoundation: await avBackend.inspectMediaStats()
+        case .libmpv: mpvBackend.inspectMediaStats()
         }
     }
 
@@ -183,6 +262,7 @@ public final class AdaptivePlaybackController {
     }
 
     public func setEqualizerPreset(_ preset: EqualizerPreset) {
+        if preset != .off { ensureMpvBackendForFilterIfNeeded() }
         if activeBackend == .libmpv {
             mpvBackend.setEqualizerPreset(preset)
         }
@@ -219,17 +299,39 @@ public final class AdaptivePlaybackController {
 
     public func selectSubtitleTrack(_ option: SubtitleTrackOption?) async {
         switch activeBackend {
-        case .avFoundation: await avBackend.selectSubtitleTrack(option)
-        case .libmpv: mpvBackend.selectSubtitleTrack(option)
+        case .avFoundation:
+            await avBackend.selectSubtitleTrack(option)
+            activeSubtitleCues = avBackend.activeExternalSubCues
+        case .libmpv:
+            mpvBackend.selectSubtitleTrack(option)
+            if let ext = option?.externalURLString, let url = URL(string: ext), url.isFileURL {
+                loadedExternalCues = SubtitleParser.parse(url: url)
+                activeSubtitleCues = loadedExternalCues
+            } else {
+                activeSubtitleCues = []
+            }
         }
         activeSubtitleText = nil
         await refreshTracks()
     }
 
+    public func selectSecondarySubtitleTrack(_ option: SubtitleTrackOption?) {
+        switch activeBackend {
+        case .avFoundation: avBackend.selectSecondarySubtitleTrack(option)
+        case .libmpv: mpvBackend.selectSecondarySubtitleTrack(option)
+        }
+        secondarySubtitleText = nil
+    }
+
     public func addExternalSubtitle(url: URL) async {
         switch activeBackend {
-        case .avFoundation: await avBackend.addExternalSubtitle(url: url)
-        case .libmpv: mpvBackend.addExternalSubtitle(url: url)
+        case .avFoundation:
+            await avBackend.addExternalSubtitle(url: url)
+            activeSubtitleCues = avBackend.activeExternalSubCues
+        case .libmpv:
+            mpvBackend.addExternalSubtitle(url: url)
+            loadedExternalCues = SubtitleParser.parse(url: url)
+            activeSubtitleCues = loadedExternalCues
         }
         await refreshTracks()
     }
@@ -294,6 +396,7 @@ public final class AdaptivePlaybackController {
                         let dur = self.avBackend.durationMs
                         if dur > 0 { self.durationMs = dur }
                         self.activeSubtitleText = self.avBackend.currentSubtitleText(delayMs: self.subtitleDelayMs)
+                        self.secondarySubtitleText = self.avBackend.currentSecondarySubtitleText(delayMs: self.subtitleDelayMs)
                         self.glowSampleTick += 1
                         if self.isPlaying && self.glowSampleTick % 4 == 0,
                            let sampled = self.avBackend.sampleAmbientGlow()
@@ -307,6 +410,7 @@ public final class AdaptivePlaybackController {
                         let dur = self.mpvBackend.durationMs
                         if dur > 0 { self.durationMs = dur }
                         self.activeSubtitleText = self.mpvBackend.currentSubtitleText
+                        self.secondarySubtitleText = self.mpvBackend.currentSecondarySubtitleText
                     }
                     if let cue = self.activeSubtitleText, !cue.isEmpty, cue != self.lastSpokenCue {
                         self.lastSpokenCue = cue
@@ -331,7 +435,13 @@ public struct AdaptiveVideoSurface: View {
     public var body: some View {
         switch controller.activeBackend {
         case .avFoundation:
-            AVPlayerSurfaceView(player: controller.avBackend.player, resizeMode: resizeMode)
+            AVPlayerSurfaceView(
+                player: controller.avBackend.player,
+                resizeMode: resizeMode,
+                onLayerReady: { layer in
+                    controller.avBackend.attachPlayerLayer(layer)
+                }
+            )
         case .libmpv:
             MpvMetalSurfaceView(backend: controller.mpvBackend, resizeMode: resizeMode)
         }
