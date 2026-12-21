@@ -315,4 +315,20 @@ struct VidplayerFuzzTests {
         }
         #expect(resolvedSize.width == 120 && resolvedSize.height == 68)
     }
+
+    @Test("ClipstralEngine expands .aimodel bundles into their inner files")
+    func clipstralRemoteFilePaths() {
+        let base = ClipstralEngine.remoteFilePaths(variantID: "gpu-int8-block32", includeANEVision: false)
+        #expect(base.count == 11)
+        #expect(base.contains("manifest.json"))
+        #expect(base.contains("tokenizer.json"))
+        #expect(base.contains("gpu-int8-block32/text.aimodel/main.mlirb"))
+        #expect(base.contains("gpu-int8-block32/vision.aimodel/main.hash"))
+        #expect(base.contains("gpu-int8-block32/temporal.aimodel/metadata.json"))
+        #expect(!base.contains("gpu-int8-block32/text.aimodel"))
+
+        let withANE = ClipstralEngine.remoteFilePaths(variantID: "gpu-fp16", includeANEVision: true)
+        #expect(withANE.count == 14)
+        #expect(withANE.contains("ane-fp16/vision.aimodel/main.mlirb"))
+    }
 }
