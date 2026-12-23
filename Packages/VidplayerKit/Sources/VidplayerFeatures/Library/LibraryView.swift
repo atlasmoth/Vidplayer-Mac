@@ -96,6 +96,19 @@ public struct VidplayerRootView: View {
             WindowBridge.shared.configureMainWindowAppearance()
             await container.bootstrap()
         }
+        .background {
+            Button("") {
+                if container.isPlayerPresented {
+                    container.playerVM.activePopover = .inVideoSearch
+                } else {
+                    container.libraryVM.searchFocusRequestID = UUID()
+                }
+            }
+            .keyboardShortcut("f", modifiers: [.control])
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
     }
 }
 
@@ -164,7 +177,9 @@ public struct LibraryShellView: View {
         }
         .background(VidplayerTheme.canvas)
         .onChange(of: vm.searchFocusRequestID) { _, _ in
-            isSearchFocused = true
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
         }
         .dropDestination(for: URL.self) { items, _ in
             guard let url = items.first else { return false }
