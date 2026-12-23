@@ -109,7 +109,46 @@ public struct LibraryShellView: View {
     @State private var showNewPlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var pendingPlaylistVideoId: String?
+    @State private var pendingClearHistoryAction: ClearHistoryAction?
     @State private var isDropTargeted = false
+
+    private enum ClearHistoryAction: Identifiable {
+        case watchOnly
+        case searchOnly
+        case all
+
+        var id: String {
+            switch self {
+            case .watchOnly: "watch"
+            case .searchOnly: "search"
+            case .all: "all"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .watchOnly: "Clear Watch History?"
+            case .searchOnly: "Clear Search History?"
+            case .all: "Clear All History?"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .watchOnly: "Removes all watch history and saved resume positions. Your video files will not be touched."
+            case .searchOnly: "Removes all saved text, image, and video search queries."
+            case .all: "Removes all watch history, saved resume positions, and search history. Your video files will not be touched."
+            }
+        }
+
+        var confirmTitle: String {
+            switch self {
+            case .watchOnly: "Clear Watch History"
+            case .searchOnly: "Clear Search History"
+            case .all: "Clear All History"
+            }
+        }
+    }
 
     public init(container: AppContainer) {
         self.container = container
@@ -188,15 +227,42 @@ public struct LibraryShellView: View {
                 pendingPlaylistVideoId = nil
             }
         }
+        .confirmationDialog(
+            pendingClearHistoryAction?.title ?? "Clear History?",
+            isPresented: Binding(
+                get: { pendingClearHistoryAction != nil },
+                set: { if !$0 { pendingClearHistoryAction = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let action = pendingClearHistoryAction {
+                Button(action.confirmTitle, role: .destructive) {
+                    switch action {
+                    case .watchOnly: vm.clearWatchHistory()
+                    case .searchOnly: vm.clearSearchHistory()
+                    case .all: vm.clearAllHistory()
+                    }
+                    pendingClearHistoryAction = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingClearHistoryAction = nil
+            }
+        } message: {
+            if let action = pendingClearHistoryAction {
+                Text(action.message)
+            }
+        }
     }
 
     // MARK: - Sidebar
 
     private func sidebar(vm: LibraryViewModel) -> some View {
-        VStack(spacing: 0) {
+        let visibleModes = LibraryViewMode.allCases.filter { $0 != .folders || vm.hasSubfolders }
+        return VStack(spacing: 0) {
             List {
                 Section("Library") {
-                    ForEach(LibraryViewMode.allCases) { mode in
+                    ForEach(visibleModes) { mode in
                         Button {
                             vm.setViewMode(mode)
                         } label: {
@@ -407,8 +473,8 @@ public struct LibraryShellView: View {
                         VStack(alignment: .leading, spacing: 20) {
                             Color.clear.frame(height: 1).id("library_top")
 
-                            if !vm.hasActiveSearch && vm.viewMode == .history && !vm.continueWatchingVideos.isEmpty {
-                                continueWatchingSection(vm: vm)
+                            if !vm.hasActiveSearch && vm.viewMode == .history {
+                                historyHeaderBar(vm: vm)
                             }
 
                             if vm.viewMode == .duplicates {
@@ -430,31 +496,47 @@ public struct LibraryShellView: View {
                                 if items.isEmpty {
                                     HStack {
                                         Spacer()
-                                        ExpressiveEmptyCard(
-                                            systemImage: vm.hasActiveSearch
-                                                ? "sparkle.magnifyingglass"
-                                                : (vm.viewMode == .history ? "clock.arrow.circlepath" : "film"),
-                                            title: vm.hasActiveSearch
-                                                ? "No matching scenes or titles"
-                                                : (vm.viewMode == .history ? "No watch history yet" : "No videos here yet"),
-                                            message: vm.hasActiveSearch
-                                                ? "Try another phrase, drop a reference photo, or check AI Search indexing in AI Hub."
-                                                : (vm.viewMode == .history
-                                                    ? "Videos you start or finish watching will appear here so you can jump right back in."
-                                                    : "Add a folder or refresh your sources."),
-                                            primaryTitle: vm.hasActiveSearch
-                                                ? "Clear Search"
-                                                : (vm.viewMode == .history ? "Browse All Videos" : "Add Folder"),
-                                            onPrimary: {
-                                                if vm.hasActiveSearch {
-                                                    vm.clearSearch(refocus: true)
-                                                } else if vm.viewMode == .history {
-                                                    vm.setViewMode(.all)
-                                                } else {
-                                                    container.addFolder()
-                                                }
-                                            }
-                                        )
+                                        if vm.viewMode == .history && !vm.hasActiveSearch && vm.historyFilter == .inProgress {
+                                            ExpressiveEmptyCard(
+                                                systemImage: "clock.arrow.circlepath",
+                                                title: "No videos in progress",
+                                                message: "All videos in your watch history are finished.",
+                                                primaryTitle: "Show All History",
+                                                onPrimary: { vm.historyFilter = .all }
+                                            )
+                                        } else {
+                                            ExpressiveEmptyCard(
+                                                systemImage: vm.hasActiveSearch
+                                                    ? "sparkle.magnifyingglass"
+                                                    : (vm.viewMode == .history ? "clock.arrow.circlepath" : "film"),
+                                                title: vm.hasActiveSearch
+                                                    ? "No matching scenes or titles"
+                                                    : (vm.viewMode == .history ? "No watch history yet" : "No videos here yet"),
+                                                message: vm.hasActiveSearch
+                                                    ? "Try another phrase, drop a reference photo, or check AI Search indexing in AI Hub."
+                                                    : (vm.viewMode == .history
+                                                        ? "Videos you start or finish watching will appear here so you can jump right back in."
+                                                        : "Add a folder or refresh your sources."),
+                                                primaryTitle: vm.hasActiveSearch
+                                                    ? "Clear Search"
+                                                    : (vm.viewMode == .history ? "Browse All Videos" : "Add Folder"),
+                                                onPrimary: {
+                                                    if vm.hasActiveSearch {
+                                                        vm.clearSearch(refocus: true)
+                                                    } else if vm.viewMode == .history {
+                                                        vm.setViewMode(.all)
+                                                    } else {
+                                                        container.addFolder()
+                                                    }
+                                                },
+                                                secondaryTitle: (vm.viewMode == .history && !vm.hasActiveSearch && !vm.searchHistory.isEmpty)
+                                                    ? "Clear Search History"
+                                                    : nil,
+                                                onSecondary: (vm.viewMode == .history && !vm.hasActiveSearch && !vm.searchHistory.isEmpty)
+                                                    ? { pendingClearHistoryAction = .searchOnly }
+                                                    : nil
+                                            )
+                                        }
                                         Spacer()
                                     }
                                     .padding(.top, 40)
@@ -803,89 +885,81 @@ public struct LibraryShellView: View {
         .background(VidplayerTheme.surfaceLow.opacity(0.7))
     }
 
-    // MARK: - Continue Watching
+    // MARK: - History Header
 
-    private func continueWatchingSection(vm: LibraryViewModel) -> some View {
-        let items = vm.continueWatchingVideos
+    private func historyHeaderBar(vm: LibraryViewModel) -> some View {
+        let hasWatch = vm.hasAnyWatchHistory
+        let hasSearch = !vm.searchHistory.isEmpty
+
         return VStack(alignment: .leading, spacing: 10) {
-            Button {
-                if let first = items.first {
-                    container.openVideo(first, queue: items)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text("Continue Watching")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(VidplayerTheme.onSurface)
-                    Image(systemName: "chevron.right")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(VidplayerTheme.accentPeach)
+            HStack(spacing: 10) {
+                Text("Watch History")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(VidplayerTheme.onSurface)
+
+                Text("\(vm.displayedVideos.count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(VidplayerTheme.surfaceHigh))
+
+                Spacer()
+
+                if hasWatch || hasSearch {
+                    Menu {
+                        Button("Clear Watch History", systemImage: "clock.arrow.circlepath") {
+                            pendingClearHistoryAction = .watchOnly
+                        }
+                        .disabled(!hasWatch)
+
+                        Button("Clear Search History", systemImage: "magnifyingglass") {
+                            pendingClearHistoryAction = .searchOnly
+                        }
+                        .disabled(!hasSearch)
+
+                        if hasWatch && hasSearch {
+                            Divider()
+                            Button("Clear All History", systemImage: "trash", role: .destructive) {
+                                pendingClearHistoryAction = .all
+                            }
+                        }
+                    } label: {
+                        Label("Clear History", systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VidplayerTheme.onSurface)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(VidplayerTheme.surfaceHigh))
+                            .overlay(Capsule().strokeBorder(VidplayerTheme.hairline))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
             }
-            .buttonStyle(.plain)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(items) { video in
-                        let progress = vm.progressMap[video.id]
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button {
-                                container.openVideo(video, queue: items)
-                            } label: {
-                                ZStack(alignment: .bottomLeading) {
-                                    VideoThumbnailImage(path: video.thumbnailPath, fallbackHue: VideoFormatting.hue(for: video.id))
-                                        .frame(width: 230, height: 130)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                                    if let p = progress, p.progressFraction > 0.01 {
-                                        GeometryReader { geo in
-                                            ZStack(alignment: .leading) {
-                                                Rectangle().fill(Color.black.opacity(0.55))
-                                                Rectangle()
-                                                    .fill(VidplayerTheme.accentPeach)
-                                                    .frame(width: geo.size.width * p.progressFraction)
-                                            }
-                                            .frame(height: 3.5)
-                                        }
-                                        .frame(height: 3.5)
-                                        .clipShape(Capsule())
-                                        .padding(6)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-
-                            HStack(spacing: 4) {
-                                Button {
-                                    container.openVideo(video, queue: items)
-                                } label: {
-                                    Text(video.title)
-                                        .font(.callout.weight(.medium))
-                                        .foregroundStyle(VidplayerTheme.onSurface)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.plain)
-
-                                Menu {
-                                    videoContextMenu(video: video, queue: items, vm: vm)
-                                } label: {
-                                    Image(systemName: "ellipsis")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
-                                        .frame(width: 24, height: 24)
-                                        .contentShape(Rectangle())
-                                }
-                                .menuStyle(.borderlessButton)
-                                .menuIndicator(.hidden)
-                                .fixedSize()
-                            }
-                            .frame(width: 230)
-                        }
-                        .contextMenu {
-                            videoContextMenu(video: video, queue: items, vm: vm)
-                        }
+            HStack(spacing: 8) {
+                ForEach(HistoryFilter.allCases) { filter in
+                    let isSelected = vm.historyFilter == filter
+                    let label: String = switch filter {
+                    case .all:
+                        "All"
+                    case .inProgress:
+                        vm.inProgressHistoryCount > 0 ? "In Progress (\(vm.inProgressHistoryCount))" : "In Progress"
                     }
+                    Button {
+                        vm.historyFilter = filter
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isSelected ? .black : VidplayerTheme.onSurfaceVariant)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule().fill(isSelected ? VidplayerTheme.accentPeach : VidplayerTheme.surfaceHigh)
+                            )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }

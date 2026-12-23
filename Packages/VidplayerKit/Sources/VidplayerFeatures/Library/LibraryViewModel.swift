@@ -6,6 +6,13 @@ import VidplayerIntelligence
 import VidplayerModels
 import VidplayerPlatform
 
+public enum HistoryFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case inProgress = "In Progress"
+
+    public var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 public final class LibraryViewModel {
@@ -28,6 +35,7 @@ public final class LibraryViewModel {
 
     public var activeSourceId: String? { didSet { rebuildDerivedListsIfNeeded() } }
     public var viewMode: LibraryViewMode = .all { didSet { rebuildDerivedListsIfNeeded() } }
+    public var historyFilter: HistoryFilter = .all { didSet { rebuildDerivedListsIfNeeded() } }
     public var layoutMode: LibraryLayoutMode = .grid
     public var quickFilter: LibraryQuickFilter = .all { didSet { rebuildDerivedListsIfNeeded() } }
     public var sortField: SortField = .createdAt { didSet { rebuildDerivedListsIfNeeded() } }
@@ -50,6 +58,9 @@ public final class LibraryViewModel {
     public private(set) var displayedVideos: [VideoItem] = []
     public private(set) var continueWatchingVideos: [VideoItem] = []
     public private(set) var folders: [FolderEntry] = []
+    public private(set) var hasSubfolders = false
+    public private(set) var inProgressHistoryCount = 0
+    public private(set) var hasAnyWatchHistory = false
 
     public private(set) var isSyncing = false
     public var inspectorVideo: VideoItem?
@@ -154,19 +165,32 @@ public final class LibraryViewModel {
             return true
         }
 
-        // Continue Watching (used on History tab)
-        continueWatchingVideos = visibleBySource
+        hasSubfolders = visibleBySource.contains { !$0.folderPath.isEmpty }
+        if !hasSubfolders && viewMode == .folders && !isSyncing && !sources.isEmpty {
+            suppressDerivedRebuild = true
+            viewMode = .all
+            selectedFolderPath = nil
+            suppressDerivedRebuild = false
+            Task {
+                _ = await preferences.updatePreferences { $0.libraryViewMode = .all }
+            }
+        }
+
+        // In-progress videos (for History filter count & quick resume)
+        let inProgress = visibleBySource
             .filter { video in
-                if let progress = progressMap[video.id], progress.shouldResume { return true }
-                return video.lastViewedAt != nil
+                progressMap[video.id]?.shouldResume == true
             }
             .sorted { a, b in
                 let aDate = max(progressMap[a.id]?.updatedAt ?? .distantPast, a.lastViewedAt ?? .distantPast)
                 let bDate = max(progressMap[b.id]?.updatedAt ?? .distantPast, b.lastViewedAt ?? .distantPast)
                 return aDate > bDate
             }
-            .prefix(16)
-            .map { $0 }
+        inProgressHistoryCount = inProgress.count
+        continueWatchingVideos = Array(inProgress.prefix(16))
+        hasAnyWatchHistory = visibleBySource.contains { video in
+            progressMap[video.id] != nil || video.lastViewedAt != nil
+        }
 
         // Folders overview (only computed when in folders mode at root)
         if viewMode == .folders && selectedFolderPath == nil {
@@ -236,7 +260,12 @@ public final class LibraryViewModel {
         case .history:
             list = list
                 .filter { video in
-                    progressMap[video.id] != nil || video.lastViewedAt != nil
+                    switch historyFilter {
+                    case .all:
+                        progressMap[video.id] != nil || video.lastViewedAt != nil
+                    case .inProgress:
+                        progressMap[video.id]?.shouldResume == true
+                    }
                 }
                 .sorted { a, b in
                     let aDate = max(progressMap[a.id]?.updatedAt ?? .distantPast, a.lastViewedAt ?? .distantPast)
@@ -626,6 +655,25 @@ public final class LibraryViewModel {
         Task {
             searchHistory = await preferences.clearSearchHistory()
             onToast?("Search history cleared")
+        }
+    }
+
+    public func clearWatchHistory() {
+        Task {
+            await repository.db.clearWatchHistory()
+            historyFilter = .all
+            await reloadProgressAndVideos()
+            onToast?("Watch history cleared")
+        }
+    }
+
+    public func clearAllHistory() {
+        Task {
+            await repository.db.clearWatchHistory()
+            searchHistory = await preferences.clearSearchHistory()
+            historyFilter = .all
+            await reloadProgressAndVideos()
+            onToast?("Watch and search history cleared")
         }
     }
 
