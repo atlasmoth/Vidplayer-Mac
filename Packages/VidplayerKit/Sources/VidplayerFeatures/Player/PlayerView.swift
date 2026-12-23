@@ -8,6 +8,9 @@ import VidplayerPlayback
 public struct CinemaPlayerView: View {
     @Environment(\.openWindow) private var openWindow
     public let container: AppContainer
+    @FocusState private var isPlayerFocused: Bool
+    @FocusState private var isInVideoSearchFocused: Bool
+    @State private var keyMonitor: Any?
     @State private var isDraggingScrubber = false
     @State private var dragScrubMs: Int64 = 0
     @State private var newBookmarkLabel = ""
@@ -222,6 +225,33 @@ public struct CinemaPlayerView: View {
         }
         .background(Color.black)
         .focusable()
+        .focused($isPlayerFocused)
+        .focusEffectDisabled()
+        .onAppear {
+            DispatchQueue.main.async {
+                isPlayerFocused = true
+            }
+            installKeyMonitor(vm: vm)
+        }
+        .onDisappear {
+            removeKeyMonitor()
+        }
+        .onChange(of: vm.currentVideo?.id) { _, _ in
+            DispatchQueue.main.async {
+                isPlayerFocused = true
+            }
+        }
+        .onChange(of: vm.activePopover) { _, newValue in
+            if newValue == .none {
+                DispatchQueue.main.async {
+                    isPlayerFocused = true
+                }
+            } else if newValue == .inVideoSearch {
+                DispatchQueue.main.async {
+                    isInVideoSearchFocused = true
+                }
+            }
+        }
         .onKeyPress(.space) {
             guard vm.activePopover == .none && !vm.showQueueSidebar && !vm.showTranscriptSidebar else { return .ignored }
             vm.togglePlayPause()
@@ -270,6 +300,85 @@ public struct CinemaPlayerView: View {
             default: return .ignored
             }
             return .handled
+        }
+    }
+
+    private func installKeyMonitor(vm: PlayerViewModel) {
+        removeKeyMonitor()
+        let appContainer = container
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let keyCode = event.keyCode
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            let chars = event.charactersIgnoringModifiers?.lowercased()
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard appContainer.isPlayerPresented else { return false }
+                // Never intercept keys while typing in a text field, or when a sheet/panel/standalone window is key
+                if let keyWin = NSApp.keyWindow {
+                    if keyWin.firstResponder is NSTextView {
+                        return false
+                    }
+                    if keyWin.attachedSheet != nil || keyWin is NSPanel {
+                        return false
+                    }
+                    if keyWin.identifier?.rawValue.contains("standalone-player") == true {
+                        return false
+                    }
+                }
+                guard mods.isEmpty else { return false }
+
+                switch keyCode {
+                case 123: // Left Arrow
+                    guard vm.activePopover == .none else { return false }
+                    vm.seekBackward()
+                    return true
+                case 124: // Right Arrow
+                    guard vm.activePopover == .none else { return false }
+                    vm.seekForward()
+                    return true
+                case 126: // Up Arrow
+                    guard vm.activePopover == .none else { return false }
+                    vm.adjustVolume(by: 0.08)
+                    return true
+                case 125: // Down Arrow
+                    guard vm.activePopover == .none else { return false }
+                    vm.adjustVolume(by: -0.08)
+                    return true
+                case 49: // Space
+                    guard vm.activePopover == .none && !vm.showQueueSidebar && !vm.showTranscriptSidebar else { return false }
+                    vm.togglePlayPause()
+                    return true
+                case 53: // Escape
+                    if vm.activePopover != .none {
+                        vm.activePopover = .none
+                    } else {
+                        appContainer.closePlayer()
+                    }
+                    return true
+                default:
+                    guard vm.activePopover == .none && !vm.showQueueSidebar && !vm.showTranscriptSidebar else { return false }
+                    guard let chars, chars.count == 1 else { return false }
+                    switch chars {
+                    case "q": vm.toggleQueueSidebar(); return true
+                    case "f": vm.toggleNativeFullScreen(); return true
+                    case "t": vm.toggleDisplayMode(); return true
+                    case "p": vm.toggleNativePiP(); return true
+                    case "i": vm.toggleMediaInfoHUD(); return true
+                    case "c": vm.toggleTranscriptSidebar(); return true
+                    case "m": vm.toggleMute(); return true
+                    case ",": vm.controller.stepFrame(forward: false); return true
+                    case ".": vm.controller.stepFrame(forward: true); return true
+                    default: return false
+                    }
+                }
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
         }
     }
 
@@ -1282,6 +1391,7 @@ public struct CinemaPlayerView: View {
                     )
                 )
                 .textFieldStyle(.roundedBorder)
+                .focused($isInVideoSearchFocused)
                 if vm.isSearchingInVideo {
                     ProgressView().controlSize(.small)
                 }
