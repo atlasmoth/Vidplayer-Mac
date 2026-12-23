@@ -160,6 +160,20 @@ public actor LibraryDatabaseActor {
         }
     }
 
+    public func clearWatchHistory() {
+        if let allProgress = try? modelContext.fetch(FetchDescriptor<SDPlaybackProgress>()) {
+            for entry in allProgress {
+                modelContext.delete(entry)
+            }
+        }
+        if let allVideos = try? modelContext.fetch(FetchDescriptor<SDVideoItem>()) {
+            for video in allVideos where video.lastViewedAt != nil {
+                video.lastViewedAt = nil
+            }
+        }
+        try? modelContext.save()
+    }
+
     public func fetchPlaylists() -> [PlaylistItem] {
         let desc = FetchDescriptor<SDPlaylist>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
         return (try? modelContext.fetch(desc).map { $0.toDomain() }) ?? []
