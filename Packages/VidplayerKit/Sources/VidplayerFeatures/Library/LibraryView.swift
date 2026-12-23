@@ -1082,6 +1082,9 @@ public struct LibraryShellView: View {
                             } else {
                                 container.openVideo(video, queue: items, startPositionMs: startMs)
                             }
+                        },
+                        menuContent: {
+                            videoContextMenu(video: video, queue: items, vm: vm)
                         }
                     )
                     .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
@@ -1104,6 +1107,9 @@ public struct LibraryShellView: View {
                             } else {
                                 container.openVideo(video, queue: items, startPositionMs: startMs)
                             }
+                        },
+                        menuContent: {
+                            videoContextMenu(video: video, queue: items, vm: vm)
                         }
                     )
                     .onAppear { vm.ensureThumbnailIfNeeded(for: video) }
@@ -1181,7 +1187,7 @@ private struct CardHoverPreviewOverlay: View {
     }
 }
 
-private struct VideoGridCard: View {
+private struct VideoGridCard<MenuContent: View>: View {
     let video: VideoItem
     let progress: PlaybackProgress?
     let hit: VisualSearchHit?
@@ -1189,15 +1195,16 @@ private struct VideoGridCard: View {
     let isSelected: Bool
     let hoverPreview: HoverPreviewController
     let onOpen: (Int64?) -> Void
+    @ViewBuilder let menuContent: () -> MenuContent
 
     @State private var isHovered = false
     @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
-        Button {
-            onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+            } label: {
                 Color.clear
                     .aspectRatio(16 / 9, contentMode: .fit)
                     .overlay {
@@ -1274,27 +1281,51 @@ private struct VideoGridCard: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(isHovered ? VidplayerTheme.accentPeach.opacity(0.7) : VidplayerTheme.hairline, lineWidth: isHovered ? 1.5 : 1)
                     )
+            }
+            .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(video.title)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(VidplayerTheme.onSurface)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(VideoFormatting.bytes(video.sizeBytes))
-                        Text("·")
-                        Text(video.videoCodec ?? video.fileExtension.uppercased())
-                        if video.isFavorite {
-                            Image(systemName: "heart.fill")
-                                .foregroundStyle(VidplayerTheme.accentPeach)
+            HStack(alignment: .top, spacing: 6) {
+                Button {
+                    onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(video.title)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(VidplayerTheme.onSurface)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Text(VideoFormatting.bytes(video.sizeBytes))
+                            Text("·")
+                            Text(video.videoCodec ?? video.fileExtension.uppercased())
+                            if video.isFavorite {
+                                Image(systemName: "heart.fill")
+                                    .foregroundStyle(VidplayerTheme.accentPeach)
+                            }
                         }
+                        .font(.caption2)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                }
+                .buttonStyle(.plain)
+
+                if !isSelectionMode {
+                    Menu {
+                        menuContent()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Video options")
                 }
             }
         }
-        .buttonStyle(.plain)
         .onHover { hovering in
             isHovered = hovering
             hoverTask?.cancel()
@@ -1320,7 +1351,7 @@ private struct VideoGridCard: View {
     }
 }
 
-private struct VideoListRow: View {
+private struct VideoListRow<MenuContent: View>: View {
     let video: VideoItem
     let progress: PlaybackProgress?
     let hit: VisualSearchHit?
@@ -1328,71 +1359,91 @@ private struct VideoListRow: View {
     let isSelected: Bool
     let detailed: Bool
     let onOpen: (Int64?) -> Void
+    @ViewBuilder let menuContent: () -> MenuContent
 
     var body: some View {
-        Button {
-            onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
-        } label: {
-            HStack(spacing: 14) {
-                if isSelectionMode {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(isSelected ? VidplayerTheme.accentPeach : VidplayerTheme.onSurfaceVariant)
-                }
-                VideoThumbnailImage(
-                    path: video.thumbnailPath,
-                    fallbackHue: VideoFormatting.hue(for: video.id),
-                    maxPixelSize: detailed ? 320 : 220
-                )
-                    .frame(width: detailed ? 148 : 96, height: detailed ? 84 : 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(video.title)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(VidplayerTheme.onSurface)
-                            .lineLimit(1)
-                        if let hit {
-                            VisualMatchPill(hit: hit)
-                        }
+        HStack(spacing: 14) {
+            Button {
+                onOpen(hit?.hasTimestamp == true ? hit?.matchedTimestampMs : nil)
+            } label: {
+                HStack(spacing: 14) {
+                    if isSelectionMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isSelected ? VidplayerTheme.accentPeach : VidplayerTheme.onSurfaceVariant)
                     }
-                    HStack(spacing: 8) {
-                        if video.durationMs > 0 {
-                            Text(VideoFormatting.duration(video.durationMs))
-                        }
-                        Text(VideoFormatting.bytes(video.sizeBytes))
-                        if let res = video.resolutionBadge {
-                            Text(res).foregroundStyle(VidplayerTheme.accentPeach)
-                        }
-                        if video.isHDR {
-                            Text("HDR").foregroundStyle(VidplayerTheme.aiPeriwinkle)
-                        }
-                        Text(video.videoCodec ?? video.fileExtension.uppercased())
-                        if detailed && !video.relativePath.isEmpty {
-                            Text("· \(video.relativePath)")
+                    VideoThumbnailImage(
+                        path: video.thumbnailPath,
+                        fallbackHue: VideoFormatting.hue(for: video.id),
+                        maxPixelSize: detailed ? 320 : 220
+                    )
+                        .frame(width: detailed ? 148 : 96, height: detailed ? 84 : 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(video.title)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(VidplayerTheme.onSurface)
                                 .lineLimit(1)
+                            if let hit {
+                                VisualMatchPill(hit: hit)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            if video.durationMs > 0 {
+                                Text(VideoFormatting.duration(video.durationMs))
+                            }
+                            Text(VideoFormatting.bytes(video.sizeBytes))
+                            if let res = video.resolutionBadge {
+                                Text(res).foregroundStyle(VidplayerTheme.accentPeach)
+                            }
+                            if video.isHDR {
+                                Text("HDR").foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                            }
+                            Text(video.videoCodec ?? video.fileExtension.uppercased())
+                            if detailed && !video.relativePath.isEmpty {
+                                Text("· \(video.relativePath)")
+                                    .lineLimit(1)
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+
+                        if detailed, let p = progress, p.progressFraction > 0.01 {
+                            ProgressView(value: p.progressFraction)
+                                .tint(VidplayerTheme.accentPeach)
+                                .frame(maxWidth: 220)
                         }
                     }
-                    .font(.caption)
-                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
-
-                    if detailed, let p = progress, p.progressFraction > 0.01 {
-                        ProgressView(value: p.progressFraction)
-                            .tint(VidplayerTheme.accentPeach)
-                            .frame(maxWidth: 220)
+                    Spacer()
+                    if video.isFavorite {
+                        Image(systemName: "heart.fill")
+                            .foregroundStyle(VidplayerTheme.accentPeach)
                     }
                 }
-                Spacer()
-                if video.isFavorite {
-                    Image(systemName: "heart.fill")
-                        .foregroundStyle(VidplayerTheme.accentPeach)
-                }
+                .contentShape(Rectangle())
             }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12).fill(VidplayerTheme.surfaceLow))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(VidplayerTheme.hairline))
+            .buttonStyle(.plain)
+
+            if !isSelectionMode {
+                Menu {
+                    menuContent()
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Video options")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(VidplayerTheme.surfaceLow))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(VidplayerTheme.hairline))
     }
 }
 
@@ -1511,6 +1562,7 @@ private final class ThumbnailImageCache: @unchecked Sendable {
 
 private struct VideoInspectorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     let video: VideoItem
     let container: AppContainer
 
@@ -1559,6 +1611,12 @@ private struct VideoInspectorSheet: View {
                 .buttonStyle(.bordered)
 
                 Spacer()
+
+                Button("New Window") {
+                    dismiss()
+                    openWindow(id: "standalone-player", value: video.urlString)
+                }
+                .buttonStyle(.bordered)
 
                 Button("Play Video") {
                     dismiss()

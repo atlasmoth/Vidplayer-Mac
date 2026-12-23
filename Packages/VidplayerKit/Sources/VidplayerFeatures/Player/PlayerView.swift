@@ -6,6 +6,7 @@ import VidplayerModels
 import VidplayerPlayback
 
 public struct CinemaPlayerView: View {
+    @Environment(\.openWindow) private var openWindow
     public let container: AppContainer
     @State private var isDraggingScrubber = false
     @State private var dragScrubMs: Int64 = 0
@@ -329,6 +330,17 @@ public struct CinemaPlayerView: View {
                     highlighted: ctrl.isPiPActive || vm.isAlwaysOnTop
                 ) {
                     vm.toggleNativePiP()
+                }
+
+                if let activeVideo = vm.currentVideo {
+                    topPillButton(
+                        icon: "macwindow.badge.plus",
+                        label: "Window"
+                    ) {
+                        let urlStr = activeVideo.urlString
+                        container.closePlayer()
+                        openWindow(id: "standalone-player", value: urlStr)
+                    }
                 }
 
                 topPillButton(
