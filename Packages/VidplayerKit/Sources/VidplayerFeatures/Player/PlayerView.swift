@@ -8,21 +8,45 @@ import VidplayerPlayback
 public struct CinemaPlayerView: View {
     @Environment(\.openWindow) private var openWindow
     public let container: AppContainer
+    public let customPlayerVM: PlayerViewModel?
+    public let isStandaloneWindow: Bool
+    public let onClose: (() -> Void)?
     @FocusState private var isPlayerFocused: Bool
     @FocusState private var isInVideoSearchFocused: Bool
     @State private var keyMonitor: Any?
+    @State private var hostingWindow: NSWindow?
     @State private var isDraggingScrubber = false
     @State private var dragScrubMs: Int64 = 0
     @State private var newBookmarkLabel = ""
     @State private var liveMagnification: CGFloat = 1.0
     @State private var livePanOffset: CGSize = .zero
 
-    public init(container: AppContainer) {
+    public init(
+        container: AppContainer,
+        playerVM: PlayerViewModel? = nil,
+        isStandaloneWindow: Bool = false,
+        onClose: (() -> Void)? = nil
+    ) {
         self.container = container
+        self.customPlayerVM = playerVM
+        self.isStandaloneWindow = isStandaloneWindow
+        self.onClose = onClose
+    }
+
+    private var activeVM: PlayerViewModel {
+        customPlayerVM ?? container.playerVM
+    }
+
+    private func closeCurrentPlayer() {
+        if let onClose {
+            onClose()
+        } else {
+            container.closePlayer()
+        }
     }
 
     public var body: some View {
-        let vm = container.playerVM
+        let vm = activeVM
         let ctrl = vm.controller
 
         HStack(spacing: 0) {
@@ -223,7 +247,16 @@ public struct CinemaPlayerView: View {
                     .transition(.move(edge: .trailing))
             }
         }
-        .background(Color.black)
+        .background(
+            ZStack {
+                Color.black
+                PlayerWindowAccessor { win in
+                    if hostingWindow !== win {
+                        hostingWindow = win
+                    }
+                }
+            }
+        )
         .focusable()
         .focused($isPlayerFocused)
         .focusEffectDisabled()
@@ -281,7 +314,7 @@ public struct CinemaPlayerView: View {
             if vm.activePopover != .none {
                 vm.activePopover = .none
             } else {
-                container.closePlayer()
+                closeCurrentPlayer()
             }
             return .handled
         }
@@ -306,23 +339,27 @@ public struct CinemaPlayerView: View {
     private func installKeyMonitor(vm: PlayerViewModel) {
         removeKeyMonitor()
         let appContainer = container
+        let standalone = isStandaloneWindow
+        let closeAction = onClose
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let keyCode = event.keyCode
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             let chars = event.charactersIgnoringModifiers?.lowercased()
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard appContainer.isPlayerPresented else { return false }
-                // Never intercept keys while typing in a text field, or when a sheet/panel/standalone window is key
-                if let keyWin = NSApp.keyWindow {
-                    if keyWin.firstResponder is NSTextView {
-                        return false
-                    }
-                    if keyWin.attachedSheet != nil || keyWin is NSPanel {
-                        return false
-                    }
-                    if keyWin.identifier?.rawValue.contains("standalone-player") == true {
-                        return false
-                    }
+                if !standalone && !appContainer.isPlayerPresented { return false }
+                // Only intercept keys for the window actually hosting this player instance
+                guard let keyWin = NSApp.keyWindow else { return false }
+                if let hostWin = hostingWindow, keyWin !== hostWin {
+                    return false
+                }
+                if keyWin.firstResponder is NSTextView {
+                    return false
+                }
+                if keyWin.attachedSheet != nil || keyWin is NSPanel {
+                    return false
+                }
+                if !standalone && hostingWindow == nil && keyWin.identifier?.rawValue.contains("standalone-player") == true {
+                    return false
                 }
                 guard mods.isEmpty else { return false }
 
@@ -350,6 +387,8 @@ public struct CinemaPlayerView: View {
                 case 53: // Escape
                     if vm.activePopover != .none {
                         vm.activePopover = .none
+                    } else if let closeAction {
+                        closeAction()
                     } else {
                         appContainer.closePlayer()
                     }
@@ -387,9 +426,9 @@ public struct CinemaPlayerView: View {
     private func topOverlay(vm: PlayerViewModel, ctrl: AdaptivePlaybackController) -> some View {
         HStack(spacing: 12) {
             Button {
-                container.closePlayer()
+                closeCurrentPlayer()
             } label: {
-                Label("Library", systemImage: "chevron.left")
+                Label(isStandaloneWindow ? "Close" : "Library", systemImage: isStandaloneWindow ? "xmark" : "chevron.left")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(VidplayerTheme.onSurface)
                     .padding(.horizontal, 12)
@@ -441,7 +480,7 @@ public struct CinemaPlayerView: View {
                     vm.toggleNativePiP()
                 }
 
-                if let activeVideo = vm.currentVideo {
+                if !isStandaloneWindow, let activeVideo = vm.currentVideo {
                     topPillButton(
                         icon: "macwindow.badge.plus",
                         label: "Window"
@@ -1541,6 +1580,24 @@ public struct CinemaPlayerView: View {
                 }
             }
         }
-        .background(VidplayerTheme.surfaceLow)
+                .background(VidplayerTheme.surfaceLow)
+    }
+}
+
+private struct PlayerWindowAccessor: NSViewRepresentable {
+    let onResolve: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            onResolve(view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView.window)
+        }
     }
 }

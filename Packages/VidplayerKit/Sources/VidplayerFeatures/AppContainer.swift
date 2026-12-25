@@ -108,6 +108,19 @@ public final class AppContainer {
         }
     }
 
+    public func makeStandalonePlayerViewModel() -> PlayerViewModel {
+        let controller = AdaptivePlaybackController()
+        return PlayerViewModel(
+            controller: controller,
+            repository: repository,
+            preferences: preferences,
+            indexCoordinator: indexCoordinator,
+            speechService: speechService,
+            lanService: lanService,
+            networkMedia: networkMedia
+        )
+    }
+
     public func openVideo(_ video: VideoItem, queue: [VideoItem], startPositionMs: Int64? = nil) {
         hoverPreview.stopPreview()
         indexCoordinator.isMainPlayerActive = true

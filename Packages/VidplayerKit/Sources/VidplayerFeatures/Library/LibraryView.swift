@@ -1782,63 +1782,101 @@ private struct QuickLookPreviewSheet: View {
 }
 
 public struct StandalonePlayerWindowView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
+    public let container: AppContainer
     public let urlString: String
-    @State private var controller = AdaptivePlaybackController()
+    @State private var playerVM: PlayerViewModel?
 
-    public init(urlString: String) {
+    public init(container: AppContainer, urlString: String) {
+        self.container = container
         self.urlString = urlString
     }
 
     public var body: some View {
-        let title = URL(string: urlString)?.deletingPathExtension().lastPathComponent ?? "Vidplayer Window"
-        ZStack(alignment: .bottom) {
+        let fallbackTitle = URL(string: urlString)?.deletingPathExtension().lastPathComponent ?? "Vidplayer Window"
+        ZStack {
             Color.black.ignoresSafeArea()
-            AdaptiveVideoSurface(controller: controller, resizeMode: .fit)
-                .onTapGesture { controller.togglePlayPause() }
-
-            HStack(spacing: 14) {
-                Button { controller.seek(byMs: -5_000) } label: {
-                    Image(systemName: "gobackward.5").foregroundStyle(.white)
-                }.buttonStyle(.plain)
-                ExpressivePlayButton(isPlaying: controller.isPlaying) {
-                    controller.togglePlayPause()
-                }
-                Button { controller.seek(byMs: 5_000) } label: {
-                    Image(systemName: "goforward.5").foregroundStyle(.white)
-                }.buttonStyle(.plain)
-                Text(VideoFormatting.duration(controller.positionMs))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(Capsule().fill(Color.black.opacity(0.75)))
-            .padding(.bottom, 16)
-        }
-        .navigationTitle(title)
-        .frame(minWidth: 560, minHeight: 340)
-        .task {
-            if let url = URL(string: urlString) {
-                let item = VideoItem(
-                    id: "win_\(urlString.hashValue)",
-                    sourceId: "window",
-                    fileName: url.lastPathComponent,
-                    title: title,
-                    urlString: urlString,
-                    fileExtension: url.pathExtension.lowercased()
+            if let vm = playerVM {
+                CinemaPlayerView(
+                    container: container,
+                    playerVM: vm,
+                    isStandaloneWindow: true,
+                    onClose: {
+                        vm.close()
+                        dismiss()
+                    }
                 )
-                await controller.open(
+            } else {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(VidplayerTheme.accentPeach)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .navigationTitle(playerVM?.currentVideo?.title ?? fallbackTitle)
+        .frame(minWidth: 720, minHeight: 420)
+        .task(id: urlString) {
+            let vm: PlayerViewModel
+            if let existing = playerVM {
+                vm = existing
+            } else {
+                let created = container.makeStandalonePlayerViewModel()
+                created.onRequestClose = {
+                    created.close()
+                    dismiss()
+                }
+                created.onToast = { message in
+                    container.showToast(message)
+                }
+                created.onRequestFindSimilar = { video, frameImage in
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if container.isPlayerPresented {
+                        container.closePlayer()
+                    }
+                    Task {
+                        if let frameImage {
+                            await container.libraryVM.searchByCGImage(frameImage, label: "Scene from \(video.title)")
+                        } else {
+                            await container.libraryVM.searchSimilarToVideo(video)
+                        }
+                    }
+                }
+                playerVM = created
+                vm = created
+            }
+
+            let resolvedItem: VideoItem? =
+                container.libraryVM.videos.first(where: { $0.urlString == urlString })
+                ?? URL(string: urlString).map { url in
+                    VideoItem(
+                        id: "win_\(urlString.hashValue)",
+                        sourceId: "window",
+                        fileName: url.lastPathComponent,
+                        title: fallbackTitle,
+                        urlString: urlString,
+                        fileExtension: url.pathExtension.lowercased()
+                    )
+                }
+
+            if let item = resolvedItem {
+                let queue = container.libraryVM.displayedVideos.contains(where: { $0.id == item.id })
+                    ? container.libraryVM.displayedVideos
+                    : [item]
+                await vm.open(
                     video: item,
-                    startMs: 0,
-                    rate: 1.0,
-                    volume: 1.0,
-                    muted: false,
-                    restoredTrackSelection: nil
+                    queue: queue,
+                    explicitStartMs: nil,
+                    lockedSourceIds: container.libraryVM.lockedSourceIds
                 )
             }
         }
         .onDisappear {
-            controller.shutdown()
+            playerVM?.close()
+            Task {
+                await container.libraryVM.reloadProgressAndVideos()
+            }
         }
     }
 }

@@ -171,10 +171,11 @@ struct VidplayerApp: App {
 
         WindowGroup("Vidplayer Window", id: "standalone-player", for: String.self) { $urlString in
             if let urlString {
-                StandalonePlayerWindowView(urlString: urlString)
+                StandalonePlayerWindowView(container: container, urlString: urlString)
             }
         }
-        .defaultSize(width: 860, height: 520)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1080, height: 660)
 
         Settings {
             VidplayerSettingsView(container: container)
