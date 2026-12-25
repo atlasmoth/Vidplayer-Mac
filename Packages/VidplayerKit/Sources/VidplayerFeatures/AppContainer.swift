@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import SwiftData
@@ -18,6 +19,8 @@ public final class AppContainer {
     public let indexCoordinator: VisualIndexCoordinator
     public let speechService: OfflineSpeechService
     public let lanService: LanContinuityService
+    public let linkClient: VidplayerLinkClient
+    public let linkHost: VidplayerLinkHostServer
     public let networkMedia: NetworkMediaService
     public let hoverPreview: HoverPreviewController
     public let playbackController: AdaptivePlaybackController
@@ -29,6 +32,7 @@ public final class AppContainer {
     public var showingSourcesSheet = false
     public var showingAIHubSheet = false
     public var showingNetworkSheet = false
+    public var showingLinkSheet = false
     public var statusToast: String?
 
     private let directoryWatcher = DirectoryWatcher()
@@ -50,6 +54,8 @@ public final class AppContainer {
         )
         self.speechService = OfflineSpeechService(coordinator: indexCoordinator)
         self.lanService = LanContinuityService()
+        self.linkClient = VidplayerLinkClient()
+        self.linkHost = VidplayerLinkHostServer(repository: repository)
         self.networkMedia = NetworkMediaService()
         self.hoverPreview = HoverPreviewController()
         self.playbackController = AdaptivePlaybackController()
@@ -58,7 +64,8 @@ public final class AppContainer {
             repository: repository,
             preferences: preferences,
             indexCoordinator: indexCoordinator,
-            networkMedia: networkMedia
+            networkMedia: networkMedia,
+            linkClient: linkClient
         )
         self.playerVM = PlayerViewModel(
             controller: playbackController,
@@ -67,10 +74,12 @@ public final class AppContainer {
             indexCoordinator: indexCoordinator,
             speechService: speechService,
             lanService: lanService,
-            networkMedia: networkMedia
+            networkMedia: networkMedia,
+            linkClient: linkClient
         )
 
         wireCallbacks()
+        wireLinkHostDelegate()
     }
 
     private func wireCallbacks() {
@@ -103,6 +112,7 @@ public final class AppContainer {
         await libraryVM.bootstrap()
         await indexCoordinator.refreshState()
         lanService.startDiscovery()
+        linkClient.startDiscovery()
         if indexCoordinator.modelState.status == .ready && !libraryVM.videos.isEmpty {
             indexCoordinator.startIndexing(forceReindex: false, ignorePowerConstraint: false)
         }
@@ -117,7 +127,227 @@ public final class AppContainer {
             indexCoordinator: indexCoordinator,
             speechService: speechService,
             lanService: lanService,
-            networkMedia: networkMedia
+            networkMedia: networkMedia,
+            linkClient: linkClient
+        )
+    }
+
+    public func pairRemoteDevice(baseUrl: String, pin: String) async throws -> VidplayerLinkPeer {
+        let peer = try await linkClient.pair(baseUrl: baseUrl, pin: pin)
+        let source = MediaSource(
+            id: peer.id,
+            name: peer.name,
+            urlString: peer.baseUrl,
+            bookmarkData: nil,
+            type: .vidsServer,
+            includeSubfolders: true,
+            isAvailable: true,
+            isLocked: false
+        )
+        await repository.db.upsertSource(source)
+        await libraryVM.syncSource(source)
+        showToast("Paired with \(peer.name)")
+        return peer
+    }
+
+    public func handoffCurrentVideo(to peer: VidplayerLinkPeer) {
+        playerVM.handoffToLinkPeer(peer, linkHost: linkHost)
+    }
+
+    private func wireLinkHostDelegate() {
+        let repo = repository
+        let coord = indexCoordinator
+        linkHost.setDelegate(
+            VidplayerLinkHostDelegate(
+                getInfo: { [weak self] in
+                    await MainActor.run {
+                        let s = self?.linkHost.state
+                        let p = coord.indexProgress
+                        let localCount = self?.libraryVM.videos.filter { !$0.sourceId.hasPrefix("link_") }.count ?? 0
+                        return LinkInfoDTO(
+                            deviceId: s?.deviceId ?? "",
+                            deviceName: s?.deviceName ?? "Mac",
+                            platform: "macos",
+                            videoCount: localCount,
+                            aiSearchReady: coord.modelState.status == .ready && p.totalEmbeddings > 0,
+                            indexedVideos: p.indexedVideos
+                        )
+                    }
+                },
+                searchText: { [weak self] query, limit in
+                    let includeLocked = await MainActor.run { self?.linkHost.state.includeLockedVault ?? false }
+                    let sources = await repo.db.fetchSources()
+                    let excludedSources = Set(
+                        sources
+                            .filter { $0.type == .vidsServer || (!includeLocked && $0.isLocked) }
+                            .map(\.id)
+                    )
+                    let aiReady = await MainActor.run { coord.modelState.status == .ready }
+                    var results: [LinkSearchHitDTO] = []
+                    if aiReady {
+                        let hits = await coord.searchByText(
+                            query: query,
+                            activeSourceId: nil,
+                            lockedSourceIds: excludedSources
+                        )
+                        results = hits.prefix(limit).map { hit in
+                            let kindStr: String = switch hit.kind {
+                            case .spokenQuote: "spoken"
+                            case .titleMetadata: "title"
+                            default: "visual"
+                            }
+                            return LinkSearchHitDTO(
+                                videoId: hit.videoId,
+                                score: hit.score,
+                                matchedTimestampMs: hit.matchedTimestampMs,
+                                kind: kindStr
+                            )
+                        }
+                    }
+                    // Also include direct filename/title substring matches if missing
+                    let qLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !qLower.isEmpty {
+                        let existingIds = Set(results.map(\.videoId))
+                        let localVids = await repo.db.fetchAllVideos()
+                        for v in localVids where !excludedSources.contains(v.sourceId) && !existingIds.contains(v.id) {
+                            if v.title.lowercased().contains(qLower) || v.fileName.lowercased().contains(qLower) {
+                                results.append(LinkSearchHitDTO(videoId: v.id, score: 0.72, matchedTimestampMs: 0, kind: "title"))
+                                if results.count >= limit { break }
+                            }
+                        }
+                    }
+                    return Array(results.prefix(limit))
+                },
+                searchImage: { [weak self] cgImage in
+                    let includeLocked = await MainActor.run { self?.linkHost.state.includeLockedVault ?? false }
+                    let sources = await repo.db.fetchSources()
+                    let excludedSources = Set(
+                        sources
+                            .filter { $0.type == .vidsServer || (!includeLocked && $0.isLocked) }
+                            .map(\.id)
+                    )
+                    let hits = await coord.searchByImage(
+                        cgImage: cgImage,
+                        activeSourceId: nil,
+                        lockedSourceIds: excludedSources
+                    )
+                    return hits.map {
+                        LinkSearchHitDTO(videoId: $0.videoId, score: $0.score, matchedTimestampMs: $0.matchedTimestampMs, kind: "visual")
+                    }
+                },
+                searchSimilar: { [weak self] videoId in
+                    guard let video = await repo.db.fetchVideo(id: videoId) else { return [] }
+                    let includeLocked = await MainActor.run { self?.linkHost.state.includeLockedVault ?? false }
+                    let sources = await repo.db.fetchSources()
+                    let excludedSources = Set(
+                        sources
+                            .filter { $0.type == .vidsServer || (!includeLocked && $0.isLocked) }
+                            .map(\.id)
+                    )
+                    let hits = await coord.searchSimilarToVideo(
+                        video,
+                        activeSourceId: nil,
+                        lockedSourceIds: excludedSources
+                    )
+                    return hits.map {
+                        LinkSearchHitDTO(videoId: $0.videoId, score: $0.score, matchedTimestampMs: $0.matchedTimestampMs, kind: "visual")
+                    }
+                },
+                searchInVideo: { videoId, query in
+                    let hits = await coord.searchWithinVideo(videoId: videoId, query: query)
+                    return hits.map { hit in
+                        let kindStr = hit.kind == .spokenQuote ? "spoken" : "visual"
+                        return LinkSearchHitDTO(
+                            videoId: hit.videoId,
+                            score: hit.score,
+                            matchedTimestampMs: hit.matchedTimestampMs,
+                            kind: kindStr
+                        )
+                    }
+                },
+                handleHandoff: { [weak self] request in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        if let vid = request.videoId, let local = self.libraryVM.videos.first(where: { $0.id == vid }) {
+                            self.openVideo(local, queue: [local], startPositionMs: max(0, request.positionMs))
+                            NSApp.activate(ignoringOtherApps: true)
+                            self.showToast("Continued “\(local.title)” from remote device")
+                            return true
+                        }
+                        if let streamUrl = request.streamUrl, !streamUrl.isEmpty {
+                            let cleanTitle = request.title.isEmpty ? "Remote Handoff" : request.title
+                            let item = VideoItem(
+                                id: "handoff_\(streamUrl.hashValue)",
+                                sourceId: "handoff",
+                                fileName: "\(cleanTitle).mp4",
+                                title: cleanTitle,
+                                urlString: streamUrl,
+                                fileExtension: "mp4",
+                                relativePath: "Handoff"
+                            )
+                            self.openVideo(item, queue: [item], startPositionMs: max(0, request.positionMs))
+                            NSApp.activate(ignoringOtherApps: true)
+                            self.showToast("Playing “\(cleanTitle)” handed off from device")
+                            return true
+                        }
+                        return false
+                    }
+                },
+                getRemoteState: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return LinkRemotePlaybackStateDTO() }
+                        return self.currentRemotePlaybackState()
+                    }
+                },
+                handleRemoteCommand: { [weak self] cmd in
+                    await MainActor.run {
+                        guard let self else { return LinkRemotePlaybackStateDTO() }
+                        if self.isPlayerPresented {
+                            switch cmd.action.lowercased() {
+                            case "play": self.playerVM.controller.play()
+                            case "pause": self.playerVM.controller.pause()
+                            case "toggle": self.playerVM.togglePlayPause()
+                            case "seek_by":
+                                let delta = Int64(cmd.value ?? 5_000)
+                                self.playerVM.controller.seek(byMs: delta)
+                            case "seek_to":
+                                let pos = Int64(max(0, cmd.value ?? 0))
+                                self.playerVM.seekTo(pos, exact: true)
+                            case "next": self.playerVM.playNext()
+                            case "previous": self.playerVM.playPrevious()
+                            case "toggle_mute": self.playerVM.toggleMute()
+                            case "volume":
+                                if let v = cmd.value {
+                                    self.playerVM.setVolume(Float(min(max(v, 0), 1)))
+                                }
+                            case "speed":
+                                if let s = cmd.value {
+                                    self.playerVM.setPlaybackSpeed(min(max(s, 0.25), 3.0))
+                                }
+                            default: break
+                            }
+                        }
+                        return self.currentRemotePlaybackState()
+                    }
+                }
+            )
+        )
+    }
+
+    private func currentRemotePlaybackState() -> LinkRemotePlaybackStateDTO {
+        guard isPlayerPresented, let active = playerVM.currentVideo else {
+            return LinkRemotePlaybackStateDTO(isActive: false)
+        }
+        return LinkRemotePlaybackStateDTO(
+            isActive: true,
+            videoId: active.id,
+            title: active.title,
+            isPlaying: playbackController.isPlaying,
+            positionMs: playbackController.positionMs,
+            durationMs: max(playbackController.durationMs, active.durationMs),
+            volume: Double(playerVM.volume),
+            muted: playerVM.muted,
+            playbackSpeed: playerVM.playbackSpeed
         )
     }
 

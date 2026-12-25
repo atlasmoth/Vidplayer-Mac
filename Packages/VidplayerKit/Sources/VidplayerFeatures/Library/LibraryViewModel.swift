@@ -20,6 +20,7 @@ public final class LibraryViewModel {
     private let preferences: PreferencesStore
     private let indexCoordinator: VisualIndexCoordinator
     private let networkMedia: NetworkMediaService
+    private let linkClient: VidplayerLinkClient
 
     public private(set) var sources: [MediaSource] = [] { didSet { rebuildDerivedListsIfNeeded() } }
     public private(set) var videos: [VideoItem] = [] { didSet { rebuildDerivedListsIfNeeded() } }
@@ -87,12 +88,14 @@ public final class LibraryViewModel {
         repository: LibraryRepository,
         preferences: PreferencesStore,
         indexCoordinator: VisualIndexCoordinator,
-        networkMedia: NetworkMediaService
+        networkMedia: NetworkMediaService,
+        linkClient: VidplayerLinkClient = VidplayerLinkClient()
     ) {
         self.repository = repository
         self.preferences = preferences
         self.indexCoordinator = indexCoordinator
         self.networkMedia = networkMedia
+        self.linkClient = linkClient
     }
 
     public func bootstrap() async {
@@ -424,11 +427,16 @@ public final class LibraryViewModel {
 
     public func syncSource(_ source: MediaSource) async {
         isSyncing = true
-        let added = await repository.syncSource(source)
+        let added: Int
+        if source.type == .vidsServer, let peer = linkClient.peer(forSourceId: source.id) {
+            added = await syncRemotePeerSource(source, peer: peer)
+        } else {
+            added = await repository.syncSource(source)
+        }
         await reloadAll()
         isSyncing = false
         onToast?("Synced \(source.name)\(added > 0 ? " (+\(added) new)" : "")")
-        if added > 0 && indexCoordinator.modelState.status == .ready {
+        if source.type != .vidsServer && added > 0 && indexCoordinator.modelState.status == .ready {
             indexCoordinator.startIndexing(forceReindex: false, ignorePowerConstraint: false)
         }
     }
@@ -436,7 +444,13 @@ public final class LibraryViewModel {
     public func syncAllSources(silent: Bool = false) async {
         guard !isSyncing else { return }
         isSyncing = true
-        let added = await repository.syncAllSources()
+        var added = await repository.syncAllSources()
+        let remoteSources = sources.filter { $0.type == .vidsServer }
+        for src in remoteSources {
+            if let peer = linkClient.peer(forSourceId: src.id) {
+                added += await syncRemotePeerSource(src, peer: peer)
+            }
+        }
         await reloadAll()
         isSyncing = false
         if !silent {
@@ -447,7 +461,43 @@ public final class LibraryViewModel {
         }
     }
 
+    private func syncRemotePeerSource(_ source: MediaSource, peer: VidplayerLinkPeer) async -> Int {
+        do {
+            let remoteVideos = try await linkClient.fetchVideos(peer: peer)
+            let added = await repository.db.replaceVideos(forSourceId: source.id, scanned: remoteVideos)
+            // Two-way progress sync for this paired device
+            let localProgress = await repository.db.fetchProgressMap()
+            let prefix = "\(source.id)_"
+            let outgoing: [LinkProgressEntryDTO] = localProgress.values.compactMap { entry in
+                guard entry.videoId.hasPrefix(prefix) else { return nil }
+                return LinkProgressEntryDTO(
+                    videoId: String(entry.videoId.dropFirst(prefix.count)),
+                    positionMs: entry.positionMs,
+                    durationMs: entry.durationMs,
+                    updatedAtMs: Int64(entry.updatedAt.timeIntervalSince1970 * 1_000)
+                )
+            }
+            let merged = await linkClient.syncProgress(peer: peer, localEntries: outgoing)
+            for item in merged {
+                let localId = "\(source.id)_\(item.videoId)"
+                let curMs = Int64((localProgress[localId]?.updatedAt.timeIntervalSince1970 ?? 0) * 1_000)
+                if item.updatedAtMs > curMs {
+                    await repository.db.saveProgress(videoId: localId, positionMs: item.positionMs, durationMs: item.durationMs)
+                }
+            }
+            return added
+        } catch {
+            var offline = source
+            offline.isAvailable = false
+            await repository.db.upsertSource(offline)
+            return 0
+        }
+    }
+
     public func deleteSource(_ source: MediaSource) async {
+        if source.type == .vidsServer {
+            linkClient.removePeer(sourceId: source.id)
+        }
         await repository.db.deleteSource(id: source.id)
         unlockedSourceIds.remove(source.id)
         if activeSourceId == source.id { activeSourceId = nil }
@@ -505,18 +555,24 @@ public final class LibraryViewModel {
             return
         }
 
-        if indexCoordinator.modelState.status == .ready {
+        let activePeer = activeSourceId.flatMap { linkClient.peer(forSourceId: $0) }
+        if activePeer != nil || indexCoordinator.modelState.status == .ready {
             isVisualSearching = true
             let sourceFilter = activeSourceId
             let locked = lockedSourceIds
             textSearchTask = Task {
                 try? await Task.sleep(for: .milliseconds(220))
                 guard !Task.isCancelled else { return }
-                let hits = await indexCoordinator.searchByText(
-                    query: trimmed,
-                    activeSourceId: sourceFilter,
-                    lockedSourceIds: locked
-                )
+                let hits: [VisualSearchHit]
+                if let activePeer {
+                    hits = await linkClient.searchText(peer: activePeer, query: trimmed)
+                } else {
+                    hits = await indexCoordinator.searchByText(
+                        query: trimmed,
+                        activeSourceId: sourceFilter,
+                        lockedSourceIds: locked
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
                 isVisualSearching = false
@@ -554,7 +610,8 @@ public final class LibraryViewModel {
     }
 
     public func searchByImageURL(_ url: URL) async {
-        guard indexCoordinator.modelState.status == .ready else {
+        let activePeer = activeSourceId.flatMap { linkClient.peer(forSourceId: $0) }
+        guard activePeer != nil || indexCoordinator.modelState.status == .ready else {
             onToast?("Enable AI Search in AI Hub to search by image")
             return
         }
@@ -568,7 +625,8 @@ public final class LibraryViewModel {
     }
 
     public func searchByCGImage(_ cgImage: CGImage, label: String) async {
-        guard indexCoordinator.modelState.status == .ready else {
+        let activePeer = activeSourceId.flatMap { linkClient.peer(forSourceId: $0) }
+        guard activePeer != nil || indexCoordinator.modelState.status == .ready else {
             onToast?("Enable AI Search in AI Hub to search by image")
             return
         }
@@ -586,11 +644,16 @@ public final class LibraryViewModel {
             searchHistory = await preferences.recordSearchHistory(entry)
         }
 
-        let hits = await indexCoordinator.searchByImage(
-            cgImage: cgImage,
-            activeSourceId: activeSourceId,
-            lockedSourceIds: lockedSourceIds
-        )
+        let hits: [VisualSearchHit]
+        if let activePeer {
+            hits = await linkClient.searchByImage(peer: activePeer, cgImage: cgImage)
+        } else {
+            hits = await indexCoordinator.searchByImage(
+                cgImage: cgImage,
+                activeSourceId: activeSourceId,
+                lockedSourceIds: lockedSourceIds
+            )
+        }
         visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
         isVisualSearching = false
         if hits.isEmpty {
@@ -599,7 +662,8 @@ public final class LibraryViewModel {
     }
 
     public func searchSimilarToVideo(_ video: VideoItem) async {
-        guard indexCoordinator.modelState.status == .ready else {
+        let remotePeer = linkClient.peer(forSourceId: video.sourceId)
+        guard remotePeer != nil || indexCoordinator.modelState.status == .ready else {
             onToast?("Enable AI Search in AI Hub to find similar scenes")
             return
         }
@@ -619,11 +683,16 @@ public final class LibraryViewModel {
         )
         searchHistory = await preferences.recordSearchHistory(entry)
 
-        let hits = await indexCoordinator.searchSimilarToVideo(
-            video,
-            activeSourceId: activeSourceId,
-            lockedSourceIds: lockedSourceIds
-        )
+        let hits: [VisualSearchHit]
+        if let remotePeer {
+            hits = await linkClient.searchSimilar(peer: remotePeer, localVideoId: video.id)
+        } else {
+            hits = await indexCoordinator.searchSimilarToVideo(
+                video,
+                activeSourceId: activeSourceId,
+                lockedSourceIds: lockedSourceIds
+            )
+        }
         visualHitsByVideoId = Dictionary(uniqueKeysWithValues: hits.map { ($0.videoId, $0) })
         isVisualSearching = false
     }
@@ -932,6 +1001,7 @@ public final class LibraryViewModel {
     }
 
     public func ensureThumbnailIfNeeded(for video: VideoItem) {
+        guard !video.urlString.hasPrefix("http://") && !video.urlString.hasPrefix("https://") else { return }
         guard video.thumbnailPath == nil || video.durationMs == 0 || video.videoWidth == 0 else { return }
         guard inFlightProbeIds.insert(video.id).inserted else { return }
         Task { [weak self, repository] in
@@ -1003,7 +1073,8 @@ public final class LibraryViewModel {
     private func scheduleThumbnailWarmup() {
         thumbnailWarmupTask?.cancel()
         let missing = videos.filter {
-            ($0.thumbnailPath == nil || $0.durationMs == 0 || $0.videoWidth == 0)
+            !$0.urlString.hasPrefix("http://") && !$0.urlString.hasPrefix("https://")
+                && ($0.thumbnailPath == nil || $0.durationMs == 0 || $0.videoWidth == 0)
                 && !inFlightProbeIds.contains($0.id)
         }
         guard !missing.isEmpty else { return }

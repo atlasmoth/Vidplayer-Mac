@@ -23,6 +23,7 @@ public final class PlayerViewModel {
     public let indexCoordinator: VisualIndexCoordinator
     public let speechService: OfflineSpeechService
     public let lanService: LanContinuityService
+    public let linkClient: VidplayerLinkClient
 
     private let filmstripService = FilmstripService()
     private let sleepAssertion = DisplaySleepAssertion()
@@ -124,7 +125,8 @@ public final class PlayerViewModel {
         indexCoordinator: VisualIndexCoordinator,
         speechService: OfflineSpeechService,
         lanService: LanContinuityService,
-        networkMedia: NetworkMediaService
+        networkMedia: NetworkMediaService,
+        linkClient: VidplayerLinkClient = VidplayerLinkClient()
     ) {
         self.controller = controller
         self.repository = repository
@@ -133,6 +135,7 @@ public final class PlayerViewModel {
         self.speechService = speechService
         self.lanService = lanService
         self.networkMedia = networkMedia
+        self.linkClient = linkClient
 
         controller.onEnded = { [weak self] in
             self?.handlePlaybackEnded()
@@ -778,17 +781,23 @@ public final class PlayerViewModel {
         inVideoSearchText = value
         inVideoSearchTask?.cancel()
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, let videoId = currentVideo?.id else {
+        guard trimmed.count >= 2, let video = currentVideo else {
             inVideoSearchHits = []
             isSearchingInVideo = false
             return
         }
-        guard indexCoordinator.modelState.status == .ready else { return }
+        let remotePeer = linkClient.peer(forSourceId: video.sourceId)
+        guard remotePeer != nil || indexCoordinator.modelState.status == .ready else { return }
         isSearchingInVideo = true
         inVideoSearchTask = Task {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
-            let hits = await indexCoordinator.searchWithinVideo(videoId: videoId, query: trimmed)
+            let hits: [VisualSearchHit]
+            if let remotePeer {
+                hits = await linkClient.searchInVideo(peer: remotePeer, localVideoId: video.id, query: trimmed)
+            } else {
+                hits = await indexCoordinator.searchWithinVideo(videoId: video.id, query: trimmed)
+            }
             guard !Task.isCancelled else { return }
             inVideoSearchHits = hits
             isSearchingInVideo = false
@@ -816,6 +825,38 @@ public final class PlayerViewModel {
                 onToast?("Handed off to \(peer.name)")
             } else {
                 onToast?(lanService.lastStatusMessage ?? "Could not reach \(peer.name)")
+            }
+        }
+    }
+
+    public func handoffToLinkPeer(_ peer: VidplayerLinkPeer, linkHost: VidplayerLinkHostServer) {
+        guard let video = currentVideo else { return }
+        let pos = controller.positionMs
+        Task {
+            let isPeerNative = video.sourceId == peer.id
+            let targetVideoId: String? = isPeerNative
+                ? linkClient.remoteVideoId(fromLocalId: video.id, sourceId: peer.id)
+                : nil
+            var streamUrl: String? = nil
+            if !isPeerNative {
+                if !linkHost.state.isRunning {
+                    linkHost.start()
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                streamUrl = linkHost.streamURLForLocalVideo(video.id) ?? (video.urlString.hasPrefix("http") ? video.urlString : nil)
+            }
+            let req = LinkHandoffRequestDTO(
+                videoId: targetVideoId,
+                title: video.title,
+                positionMs: pos,
+                streamUrl: streamUrl
+            )
+            let ok = await linkClient.sendHandoff(peer: peer, request: req)
+            if ok {
+                controller.pause()
+                onToast?("Sent “\(video.title)” to \(peer.name)")
+            } else {
+                onToast?("Could not reach \(peer.name)")
             }
         }
     }
