@@ -65,6 +65,12 @@ public struct VidplayerRootView: View {
         )) {
             NetworkStreamSheetView(container: container)
         }
+        .sheet(isPresented: Binding(
+            get: { container.showingLinkSheet },
+            set: { container.showingLinkSheet = $0 }
+        )) {
+            VidplayerLinkSheetView(container: container)
+        }
         .sheet(item: Binding(
             get: { container.libraryVM.inspectorVideo },
             set: { container.libraryVM.inspectorVideo = $0 }
@@ -344,7 +350,9 @@ public struct LibraryShellView: View {
                             vm.selectSource(source.id)
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: source.isLocked ? "lock.fill" : "folder.fill")
+                                Image(systemName: source.type == .vidsServer
+                                      ? "macbook.and.ipad"
+                                      : (source.isLocked ? "lock.fill" : "folder.fill"))
                                     .foregroundStyle(
                                         source.isLocked
                                             ? VidplayerTheme.aiPeriwinkle
@@ -735,6 +743,21 @@ public struct LibraryShellView: View {
             }
             .buttonStyle(.bordered)
             .help("Refresh library")
+
+            Button {
+                container.showingLinkSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "macbook.and.ipad")
+                    if container.linkHost.state.isRunning {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .help("Vidplayer Link · Remote Host & Paired Devices")
 
             Button {
                 container.showingNetworkSheet = true
@@ -1622,15 +1645,28 @@ private final class ThumbnailImageCache: @unchecked Sendable {
                 return existing
             }
             let created = Task.detached(priority: .userInitiated) { [cache] () -> CGImage? in
-                let url = URL(fileURLWithPath: path)
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
                 let options: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceShouldCacheImmediately: true,
                     kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
                 ]
-                guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                let source: CGImageSource?
+                if path.hasPrefix("http://") || path.hasPrefix("https://"), let remoteURL = URL(string: path) {
+                    var req = URLRequest(url: remoteURL)
+                    req.timeoutInterval = 8
+                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                          let http = resp as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode)
+                    else { return nil }
+                    source = CGImageSourceCreateWithData(data as CFData, nil)
+                } else {
+                    let url = URL(fileURLWithPath: path)
+                    source = CGImageSourceCreateWithURL(url as CFURL, nil)
+                }
+                guard let source,
+                      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                else {
                     return nil
                 }
                 let cost = cg.bytesPerRow * cg.height

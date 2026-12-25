@@ -1392,6 +1392,20 @@ public struct CinemaPlayerView: View {
                     }
                 }
 
+                if !vm.linkClient.pairedPeers.isEmpty {
+                    Text("Send to Paired Device").font(.headline)
+                    ForEach(vm.linkClient.pairedPeers) { peer in
+                        Button {
+                            vm.handoffToLinkPeer(peer, linkHost: container.linkHost)
+                        } label: {
+                            Label("Play on \(peer.name)", systemImage: peer.platform == "android" ? "ipad.landscape" : "desktopcomputer")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(VidplayerTheme.accentPeach)
+                        .foregroundStyle(.black)
+                    }
+                }
+
                 if !vm.lanService.discoveredPeers.isEmpty {
                     Text("LAN Handoff").font(.headline)
                     ForEach(vm.lanService.discoveredPeers) { peer in

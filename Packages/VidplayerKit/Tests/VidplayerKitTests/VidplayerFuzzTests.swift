@@ -450,4 +450,109 @@ struct VidplayerFuzzTests {
         #expect(hits.contains(where: { $0.videoId == "subtle_scene" && $0.matchedTimestampMs == 25_000 }))
         #expect(!hits.contains(where: { $0.videoId == "title_noise" }))
     }
+
+    @Test("VidplayerLinkHostServer + VidplayerLinkClient pair, reject bad PIN, stream byte ranges, and relay remote commands")
+    @MainActor
+    func vidplayerLinkRoundTrip() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vidplayer_link_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sampleVideo = tmpDir.appendingPathComponent("sample.mp4")
+        let sampleBytes = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        try sampleBytes.write(to: sampleVideo)
+
+        let schema = Schema([
+            SDMediaSource.self,
+            SDVideoItem.self,
+            SDPlaybackProgress.self,
+            SDPlaylist.self,
+            SDVideoBookmark.self,
+        ])
+        let modelContainer = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
+        )
+        let repo = LibraryRepository(container: modelContainer)
+        let src = MediaSource(id: "src1", name: "Test", urlString: tmpDir.absoluteString, type: .localFolder)
+        await repo.db.upsertSource(src)
+        let vid = VideoItem(
+            id: "v1",
+            sourceId: "src1",
+            fileName: "sample.mp4",
+            title: "Sample Clip",
+            urlString: sampleVideo.absoluteString,
+            sizeBytes: Int64(sampleBytes.count),
+            durationMs: 12_000,
+            fileExtension: "mp4"
+        )
+        _ = await repo.db.replaceVideos(forSourceId: "src1", scanned: [vid])
+
+        let sub = "VidplayerLinkTest_\(UUID().uuidString.prefix(8))"
+        let host = VidplayerLinkHostServer(repository: repo, appSupportSubfolder: sub)
+        host.setDelegate(
+            VidplayerLinkHostDelegate(
+                getInfo: {
+                    LinkInfoDTO(deviceId: "test", deviceName: "TestMac", platform: "macos", videoCount: 1, aiSearchReady: true, indexedVideos: 1)
+                },
+                searchText: { query, _ in
+                    [LinkSearchHitDTO(videoId: "v1", score: 0.88, matchedTimestampMs: 4_500, kind: "visual")]
+                },
+                searchImage: { _ in [] },
+                searchSimilar: { _ in [] },
+                searchInVideo: { _, _ in
+                    [LinkSearchHitDTO(videoId: "v1", score: 0.91, matchedTimestampMs: 7_000, kind: "visual")]
+                },
+                handleHandoff: { _ in true },
+                getRemoteState: {
+                    LinkRemotePlaybackStateDTO(isActive: true, videoId: "v1", title: "Sample Clip", isPlaying: true, positionMs: 3_000, durationMs: 12_000)
+                },
+                handleRemoteCommand: { cmd in
+                    LinkRemotePlaybackStateDTO(isActive: true, videoId: "v1", title: "Sample Clip", isPlaying: cmd.action != "pause", positionMs: 8_000, durationMs: 12_000)
+                }
+            )
+        )
+        host.start()
+        defer { host.stop() }
+
+        for _ in 0..<30 where !host.state.isRunning {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(host.state.isRunning)
+        let baseUrl = "http://127.0.0.1:\(host.state.port)"
+
+        let client = VidplayerLinkClient(appSupportSubfolder: sub)
+        let health = try await client.fetchHealth(baseUrl: baseUrl)
+        #expect(health.ok && health.platform == "macos")
+
+        // Bad PIN must fail with 401
+        var rejectedBadPin = false
+        do {
+            _ = try await client.pair(baseUrl: baseUrl, pin: "000000")
+        } catch {
+            rejectedBadPin = true
+        }
+        #expect(rejectedBadPin)
+
+        // Valid PIN pairs and returns videos, remote AI search, remote control, and HTTP 206 byte range!
+        let peer = try await client.pair(baseUrl: baseUrl, pin: host.state.pairingPin)
+        let videos = try await client.fetchVideos(peer: peer)
+        #expect(videos.count == 1 && videos.first?.title == "Sample Clip")
+
+        let searchHits = await client.searchText(peer: peer, query: "sunset")
+        #expect(searchHits.first?.matchedTimestampMs == 4_500)
+
+        let cmdState = await client.sendRemoteCommand(peer: peer, action: "pause")
+        #expect(cmdState?.isPlaying == false && cmdState?.positionMs == 8_000)
+
+        // Verify HTTP 206 Partial Content byte-range streaming
+        var rangeReq = URLRequest(url: URL(string: videos[0].urlString)!)
+        rangeReq.setValue("bytes=100-199", forHTTPHeaderField: "Range")
+        let (rangeData, rangeResp) = try await URLSession.shared.data(for: rangeReq)
+        let httpResp = rangeResp as? HTTPURLResponse
+        #expect(httpResp?.statusCode == 206)
+        #expect(rangeData.count == 100)
+        #expect(rangeData == sampleBytes.subdata(in: 100..<200))
+    }
 }
