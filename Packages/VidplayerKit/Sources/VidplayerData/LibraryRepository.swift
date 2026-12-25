@@ -390,6 +390,9 @@ public final class LibraryRepository: @unchecked Sendable {
     }
 
     public func syncSource(_ source: MediaSource) async -> Int {
+        if source.type == .vidsServer {
+            return 0
+        }
         let rootURL: URL? = if let bm = source.bookmarkData {
             await MainActor.run { FolderPickerBridge.resolveBookmark(bm) } ?? source.url
         } else {

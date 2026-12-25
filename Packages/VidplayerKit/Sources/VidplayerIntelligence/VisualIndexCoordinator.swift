@@ -136,7 +136,9 @@ public final class VisualIndexCoordinator {
             guard await engine.isVariantReady(prefs.clipstralVariantID) else { return }
             if forceReindex { await vectorStore.clear() }
 
-            let allVideos = await repository.db.fetchAllVideos()
+            let allSources = await repository.db.fetchSources()
+            let remoteSourceIds = Set(allSources.filter { $0.type == .vidsServer }.map(\.id))
+            let allVideos = await repository.db.fetchAllVideos().filter { !remoteSourceIds.contains($0.sourceId) }
             guard !allVideos.isEmpty else {
                 await refreshState()
                 return
