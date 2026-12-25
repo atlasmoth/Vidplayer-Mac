@@ -97,6 +97,11 @@ struct VidplayerApp: App {
 
                 Divider()
 
+                Button("Vidplayer Link…") {
+                    container.showingLinkSheet = true
+                }
+                .keyboardShortcut("l", modifiers: [.command])
+
                 Button("Sources, Vault & Duplicates…") {
                     container.showingSourcesSheet = true
                 }

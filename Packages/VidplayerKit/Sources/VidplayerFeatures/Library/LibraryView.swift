@@ -130,6 +130,7 @@ public struct LibraryShellView: View {
     @State private var pendingPlaylistVideoId: String?
     @State private var pendingClearHistoryAction: ClearHistoryAction?
     @State private var isDropTargeted = false
+    @State private var detailWidth: CGFloat = 1000
 
     private enum ClearHistoryAction: Identifiable {
         case watchOnly
@@ -600,17 +601,30 @@ public struct LibraryShellView: View {
             }
         }
         .background(VidplayerTheme.canvas)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(detailWidth - newWidth) > 1 {
+                detailWidth = newWidth
+            }
+        }
     }
 
     private func topBar(vm: LibraryViewModel) -> some View {
-        HStack(spacing: 12) {
-            // Search Pill
+        let showInlineLayout = detailWidth >= 860
+        let showSortLabel = detailWidth >= 980
+        let showSecondaryActions = detailWidth >= 740
+        let showAIHubLabel = detailWidth >= 900
+
+        return HStack(spacing: 10) {
+            // Search Pill (flexible, never crushed)
             HStack(spacing: 8) {
                 Image(systemName: vm.isVisualSearching ? "sparkles" : "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(vm.isVisualSearching ? VidplayerTheme.aiPeriwinkle : VidplayerTheme.onSurfaceVariant)
 
                 TextField(
-                    "Search titles, scenes, objects, or quotes…",
+                    "Search titles, scenes, or quotes…",
                     text: Binding(
                         get: { vm.searchText },
                         set: { vm.updateSearchText($0) }
@@ -630,6 +644,7 @@ public struct LibraryShellView: View {
                         showSaveCollectionSheet = true
                     } label: {
                         Image(systemName: "sparkle.magnifyingglass")
+                            .font(.system(size: 13))
                             .foregroundStyle(VidplayerTheme.aiPeriwinkle)
                     }
                     .buttonStyle(.plain)
@@ -639,155 +654,321 @@ public struct LibraryShellView: View {
                         vm.clearSearch(refocus: true)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
                             .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                     }
                     .buttonStyle(.plain)
                     .help("Clear search")
                 }
 
-                Divider().frame(height: 16).overlay(VidplayerTheme.hairline)
+                Divider().frame(height: 14).overlay(VidplayerTheme.hairline)
 
                 Button {
                     vm.pickAndSearchByImage()
                 } label: {
                     Image(systemName: "photo.badge.magnifyingglass")
+                        .font(.system(size: 13))
                         .foregroundStyle(VidplayerTheme.aiPeriwinkle)
                 }
                 .buttonStyle(.plain)
-                .help("Search videos by image file")
+                .help("Search videos by image file (⌘⇧I)")
 
                 Button {
                     container.pasteImageToSearch()
                 } label: {
                     Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 13))
                         .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                 }
                 .buttonStyle(.plain)
                 .help("Paste image from clipboard to search (⌘⇧V)")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 11)
+            .frame(height: 32)
+            .frame(minWidth: 180, idealWidth: 340, maxWidth: 420)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(VidplayerTheme.surface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(isSearchFocused ? VidplayerTheme.accentPeach.opacity(0.6) : VidplayerTheme.hairline)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(isSearchFocused ? VidplayerTheme.accentPeach.opacity(0.65) : VidplayerTheme.hairline, lineWidth: 1)
                     )
             )
-            .frame(maxWidth: 460)
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            // Layout Switcher
-            HStack(spacing: 2) {
-                ForEach(LibraryLayoutMode.allCases) { mode in
-                    Button {
-                        vm.setLayoutMode(mode)
+            // Right Controls — unified 32pt height, cohesive surface grammar, zero overflow
+            HStack(spacing: 8) {
+                // Layout Switcher (segmented pill when wide, compact dropdown when narrow)
+                if showInlineLayout {
+                    HStack(spacing: 2) {
+                        ForEach(LibraryLayoutMode.allCases) { mode in
+                            Button {
+                                vm.setLayoutMode(mode)
+                            } label: {
+                                Image(systemName: mode.systemImage)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(vm.layoutMode == mode ? .black : VidplayerTheme.onSurfaceVariant)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(vm.layoutMode == mode ? VidplayerTheme.accentPeach : Color.clear)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(mode.label)
+                        }
+                    }
+                    .padding(3)
+                    .frame(height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(VidplayerTheme.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(VidplayerTheme.hairline, lineWidth: 1)
+                            )
+                    )
+                } else {
+                    Menu {
+                        ForEach(LibraryLayoutMode.allCases) { mode in
+                            Button {
+                                vm.setLayoutMode(mode)
+                            } label: {
+                                Label(mode.label, systemImage: vm.layoutMode == mode ? "checkmark" : mode.systemImage)
+                            }
+                        }
                     } label: {
-                        Image(systemName: mode.systemImage)
-                            .font(.callout)
-                            .foregroundStyle(vm.layoutMode == mode ? .black : VidplayerTheme.onSurfaceVariant)
-                            .frame(width: 28, height: 26)
+                        Image(systemName: vm.layoutMode.systemImage)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(VidplayerTheme.onSurface)
+                            .frame(width: 32, height: 32)
                             .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(vm.layoutMode == mode ? VidplayerTheme.accentPeach : Color.clear)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(VidplayerTheme.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(VidplayerTheme.hairline, lineWidth: 1)
+                                    )
                             )
                     }
-                    .buttonStyle(.plain)
-                    .help(mode.label)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("View layout")
                 }
-            }
-            .padding(3)
-            .background(RoundedRectangle(cornerRadius: 9).fill(VidplayerTheme.surface))
 
-            // Sort Menu
-            Menu {
-                ForEach(SortField.allCases) { field in
-                    Button {
-                        vm.setSortField(field)
-                    } label: {
-                        HStack {
-                            Text(field.label)
-                            if vm.sortField == field {
-                                Image(systemName: vm.sortDirection == .ascending ? "chevron.up" : "chevron.down")
+                // Sort Menu
+                Menu {
+                    ForEach(SortField.allCases) { field in
+                        Button {
+                            vm.setSortField(field)
+                        } label: {
+                            HStack {
+                                Text(field.label)
+                                if vm.sortField == field {
+                                    Image(systemName: vm.sortDirection == .ascending ? "chevron.up" : "chevron.down")
+                                }
                             }
                         }
                     }
-                }
-            } label: {
-                Label(vm.sortField.label, systemImage: "arrow.up.arrow.down")
-                    .font(.caption.weight(.medium))
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                        if showSortLabel {
+                            Text(vm.sortField.label)
+                                .font(.caption.weight(.medium))
+                                .fixedSize()
+                        }
+                    }
                     .foregroundStyle(VidplayerTheme.onSurface)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(VidplayerTheme.surface))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+                    .padding(.horizontal, showSortLabel ? 10 : 0)
+                    .frame(minWidth: 32, minHeight: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(VidplayerTheme.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(VidplayerTheme.hairline, lineWidth: 1)
+                            )
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Sort by \(vm.sortField.label)")
 
-            Button {
-                vm.toggleSelectionMode()
-            } label: {
-                Image(systemName: vm.isSelectionMode ? "checkmark.circle.fill" : "checklist")
-                    .foregroundStyle(vm.isSelectionMode ? VidplayerTheme.accentPeach : VidplayerTheme.onSurface)
-            }
-            .buttonStyle(.bordered)
-            .help("Multi-select videos")
+                // Unified Action Icon Pill (Link always visible; secondary actions fold into ⋯ on narrow widths)
+                HStack(spacing: 2) {
+                    if showSecondaryActions {
+                        toolbarIconButton(
+                            systemImage: vm.isSelectionMode ? "checkmark.circle.fill" : "checklist",
+                            tint: vm.isSelectionMode ? VidplayerTheme.accentPeach : VidplayerTheme.onSurface,
+                            isHighlighted: vm.isSelectionMode,
+                            help: "Multi-select videos (⌘⇧A)"
+                        ) {
+                            vm.toggleSelectionMode()
+                        }
 
-            Button {
-                Task { await vm.syncAllSources() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .rotationEffect(.degrees(vm.isSyncing ? 360 : 0))
-            }
-            .buttonStyle(.bordered)
-            .help("Refresh library")
+                        toolbarIconButton(
+                            systemImage: "arrow.clockwise",
+                            tint: VidplayerTheme.onSurface,
+                            rotationDegrees: vm.isSyncing ? 360 : 0,
+                            help: "Refresh library (⌘R)"
+                        ) {
+                            Task { await vm.syncAllSources() }
+                        }
 
-            Button {
-                container.showingLinkSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "macbook.and.ipad")
-                    if container.linkHost.state.isRunning {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 6, height: 6)
+                        toolbarIconButton(
+                            systemImage: "globe",
+                            tint: VidplayerTheme.onSurface,
+                            help: "Open Network Stream or Media Server (⌘U)"
+                        ) {
+                            container.showingNetworkSheet = true
+                        }
+
+                        toolbarIconButton(
+                            systemImage: "folder.badge.gearshape",
+                            tint: VidplayerTheme.onSurface,
+                            help: "Sources, Touch ID Vault & Duplicates (⌘⇧S)"
+                        ) {
+                            container.showingSourcesSheet = true
+                        }
+
+                        Divider()
+                            .frame(height: 16)
+                            .overlay(VidplayerTheme.hairline)
+                            .padding(.horizontal, 2)
+                    }
+
+                    // Vidplayer Link (always directly reachable + live green status dot)
+                    Button {
+                        container.showingLinkSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "macbook.and.ipad")
+                                .font(.system(size: 13, weight: .semibold))
+                            if container.linkHost.state.isRunning {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .foregroundStyle(container.linkHost.state.isRunning ? Color.green : VidplayerTheme.onSurface)
+                        .padding(.horizontal, container.linkHost.state.isRunning ? 7 : 0)
+                        .frame(minWidth: 28, minHeight: 26)
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Vidplayer Link · Remote Host & Paired Devices (⌘L)")
+
+                    if !showSecondaryActions {
+                        Menu {
+                            Button {
+                                vm.toggleSelectionMode()
+                            } label: {
+                                Label(vm.isSelectionMode ? "Done Selecting" : "Multi-Select Videos", systemImage: vm.isSelectionMode ? "checkmark.circle.fill" : "checklist")
+                            }
+                            Button {
+                                Task { await vm.syncAllSources() }
+                            } label: {
+                                Label("Refresh Library", systemImage: "arrow.clockwise")
+                            }
+                            Divider()
+                            Button {
+                                container.showingNetworkSheet = true
+                            } label: {
+                                Label("Network Stream / Server…", systemImage: "globe")
+                            }
+                            Button {
+                                container.showingSourcesSheet = true
+                            } label: {
+                                Label("Sources, Vault & Duplicates…", systemImage: "folder.badge.gearshape")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VidplayerTheme.onSurface)
+                                .frame(width: 28, height: 26)
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("More Library Actions")
                     }
                 }
-            }
-            .buttonStyle(.bordered)
-            .help("Vidplayer Link · Remote Host & Paired Devices")
+                .padding(.horizontal, 3)
+                .frame(height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(VidplayerTheme.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(VidplayerTheme.hairline, lineWidth: 1)
+                        )
+                )
 
-            Button {
-                container.showingNetworkSheet = true
-            } label: {
-                Image(systemName: "globe")
+                // AI Hub Pill (matches exact 32pt height)
+                Button {
+                    container.showingAIHubSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                        if showAIHubLabel {
+                            Text("AI Hub")
+                                .font(.caption.weight(.semibold))
+                                .fixedSize()
+                        }
+                    }
+                    .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+                    .padding(.horizontal, showAIHubLabel ? 11 : 0)
+                    .frame(minWidth: 32, minHeight: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(VidplayerTheme.aiPeriwinkleContainer)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(VidplayerTheme.aiPeriwinkle.opacity(0.32), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("AI Hub · Visual Search & Voice Packs (⌘⇧K)")
             }
-            .buttonStyle(.bordered)
-            .help("Open Network Stream or Media Server (⌘U)")
-
-            Button {
-                container.showingSourcesSheet = true
-            } label: {
-                Image(systemName: "folder.badge.gearshape")
-            }
-            .buttonStyle(.bordered)
-            .help("Sources, Touch ID Vault & Duplicates")
-
-            Button {
-                container.showingAIHubSheet = true
-            } label: {
-                Label("AI Hub", systemImage: "sparkles")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(VidplayerTheme.aiPeriwinkleContainer)
-            .foregroundStyle(VidplayerTheme.aiPeriwinkle)
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 30)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
         .background(VidplayerTheme.surfaceLow)
+    }
+
+    private func toolbarIconButton(
+        systemImage: String,
+        tint: Color,
+        isHighlighted: Bool = false,
+        rotationDegrees: Double = 0,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(tint)
+                .rotationEffect(.degrees(rotationDegrees))
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHighlighted ? VidplayerTheme.accentPeach.opacity(0.16) : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private func quickFilterBar(vm: LibraryViewModel) -> some View {
@@ -1851,7 +2032,7 @@ public struct StandalonePlayerWindowView: View {
         }
         .preferredColorScheme(.dark)
         .navigationTitle(playerVM?.currentVideo?.title ?? fallbackTitle)
-        .frame(minWidth: 720, minHeight: 420)
+        .frame(minWidth: 560, minHeight: 340)
         .task(id: urlString) {
             let vm: PlayerViewModel
             if let existing = playerVM {
