@@ -20,6 +20,8 @@ public struct CinemaPlayerView: View {
     @State private var newBookmarkLabel = ""
     @State private var liveMagnification: CGFloat = 1.0
     @State private var livePanOffset: CGSize = .zero
+    @State private var stageWidth: CGFloat = 1080
+    @State private var isFullscreenWindow = false
 
     public init(
         container: AppContainer,
@@ -213,6 +215,19 @@ public struct CinemaPlayerView: View {
                 }
                 .animation(.easeInOut(duration: 0.2), value: vm.showControls)
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if abs(stageWidth - newWidth) > 1 {
+                    stageWidth = newWidth
+                }
+                if let win = hostingWindow {
+                    let fs = win.styleMask.contains(.fullScreen)
+                    if fs != isFullscreenWindow {
+                        isFullscreenWindow = fs
+                    }
+                }
+            }
             .dropDestination(for: URL.self) { items, _ in
                 guard let first = items.first else { return false }
                 let ext = first.pathExtension.lowercased()
@@ -251,8 +266,18 @@ public struct CinemaPlayerView: View {
             ZStack {
                 Color.black
                 PlayerWindowAccessor { win in
+                    guard let win else { return }
                     if hostingWindow !== win {
                         hostingWindow = win
+                        win.titlebarAppearsTransparent = true
+                        win.isMovableByWindowBackground = false
+                        if isStandaloneWindow {
+                            win.backgroundColor = .black
+                        }
+                    }
+                    let fs = win.styleMask.contains(.fullScreen)
+                    if fs != isFullscreenWindow {
+                        isFullscreenWindow = fs
                     }
                 }
             }
@@ -421,27 +446,49 @@ public struct CinemaPlayerView: View {
         }
     }
 
-    // MARK: - Top Overlay
+    // MARK: - Top Overlay (Responsive Frosted-Glass Cinema Chrome)
 
     private func topOverlay(vm: PlayerViewModel, ctrl: AdaptivePlaybackController) -> some View {
-        HStack(spacing: 12) {
-            Button {
-                closeCurrentPlayer()
-            } label: {
-                Label(isStandaloneWindow ? "Close" : "Library", systemImage: isStandaloneWindow ? "xmark" : "chevron.left")
-                    .font(.callout.weight(.semibold))
+        let showExtended = stageWidth >= 1060
+        let showMedium = stageWidth >= 820
+        let showBackLabel = stageWidth >= 720
+        let showScenesLabel = stageWidth >= 980
+        let showOverflow = !showExtended
+
+        return HStack(spacing: 10) {
+            // Left: Back to Library (hidden in standalone windows where macOS traffic lights close it) + Title
+            if !isStandaloneWindow {
+                Button {
+                    closeCurrentPlayer()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 12, weight: .semibold))
+                        if showBackLabel {
+                            Text("Library")
+                                .font(.callout.weight(.semibold))
+                                .fixedSize()
+                        }
+                    }
                     .foregroundStyle(VidplayerTheme.onSurface)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(.horizontal, showBackLabel ? 12 : 0)
+                    .frame(minWidth: 32, minHeight: 32)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.black.opacity(0.58))
+                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Back to Library (Esc)")
             }
-            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(vm.currentVideo?.title ?? "Playing")
                     .font(.headline)
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 HStack(spacing: 6) {
                     Text(ctrl.activeBackend.rawValue)
                         .font(.caption2.weight(.semibold))
@@ -457,118 +504,272 @@ public struct CinemaPlayerView: View {
                             .foregroundStyle(VidplayerTheme.aiPeriwinkle)
                     }
                 }
+                .lineLimit(1)
             }
+            .frame(minWidth: 80, alignment: .leading)
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 10)
 
+            // Right: Unified 32pt frosted-glass control clusters that adapt cleanly to any width
             HStack(spacing: 8) {
-                topPillButton(icon: "sparkle.magnifyingglass", label: "Scenes", highlighted: vm.activePopover == .inVideoSearch) {
-                    vm.activePopover = vm.activePopover == .inVideoSearch ? .none : .inVideoSearch
-                }
-                .popover(isPresented: Binding(
-                    get: { vm.activePopover == .inVideoSearch },
-                    set: { if !$0 { vm.activePopover = .none } }
-                )) {
-                    inVideoSearchPopover(vm: vm)
-                }
+                // Extended secondary cluster (wide windows only)
+                if showExtended {
+                    glassCluster {
+                        topIconButton(
+                            icon: "text.quote",
+                            help: "Subtitle CueJump Sidebar (C)",
+                            highlighted: vm.showTranscriptSidebar
+                        ) {
+                            vm.toggleTranscriptSidebar()
+                        }
 
-                topPillButton(
-                    icon: ctrl.isPiPActive ? "pip.exit" : "pip.enter",
-                    label: "PiP",
-                    highlighted: ctrl.isPiPActive || vm.isAlwaysOnTop
-                ) {
-                    vm.toggleNativePiP()
-                }
+                        topIconButton(
+                            icon: "info.circle",
+                            help: "Media Info HUD (I)",
+                            highlighted: vm.showMediaInfoHUD
+                        ) {
+                            vm.toggleMediaInfoHUD()
+                        }
 
-                if !isStandaloneWindow, let activeVideo = vm.currentVideo {
-                    topPillButton(
-                        icon: "macwindow.badge.plus",
-                        label: "Window"
-                    ) {
-                        let urlStr = activeVideo.urlString
-                        container.closePlayer()
-                        openWindow(id: "standalone-player", value: urlStr)
+                        topIconButton(
+                            icon: vm.displayMode == .theater ? "rectangle.expand.vertical" : "rectangle.inset.filled",
+                            help: "Toggle Theater / Edge-to-Edge (T)"
+                        ) {
+                            vm.toggleDisplayMode()
+                        }
+
+                        if !isStandaloneWindow, let activeVideo = vm.currentVideo {
+                            topIconButton(
+                                icon: "macwindow.badge.plus",
+                                help: "Open in New Window"
+                            ) {
+                                let urlStr = activeVideo.urlString
+                                container.closePlayer()
+                                openWindow(id: "standalone-player", value: urlStr)
+                            }
+                        }
+
+                        if ctrl.activeBackend == .avFoundation {
+                            AirPlayRoutePickerView(player: ctrl.avBackend.player)
+                                .frame(width: 28, height: 28)
+                                .help("AirPlay 2")
+                        }
                     }
                 }
 
-                topPillButton(
-                    icon: "text.quote",
-                    label: "CueJump",
-                    highlighted: vm.showTranscriptSidebar
-                ) {
-                    vm.toggleTranscriptSidebar()
+                // Medium window controls (PiP + Fullscreen)
+                if showMedium {
+                    glassCluster {
+                        topIconButton(
+                            icon: ctrl.isPiPActive ? "pip.exit" : "pip.enter",
+                            help: "Picture in Picture / Float on Top (P)",
+                            highlighted: ctrl.isPiPActive || vm.isAlwaysOnTop
+                        ) {
+                            vm.toggleNativePiP()
+                        }
+
+                        topIconButton(
+                            icon: isFullscreenWindow ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                            help: "Toggle Fullscreen (F)",
+                            highlighted: isFullscreenWindow
+                        ) {
+                            vm.toggleNativeFullScreen()
+                        }
+                    }
                 }
 
-                topPillButton(
-                    icon: "info.circle",
-                    label: "Info",
-                    highlighted: vm.showMediaInfoHUD
-                ) {
-                    vm.toggleMediaInfoHUD()
-                }
+                // Primary core controls (always visible, never clipped)
+                glassCluster {
+                    Button {
+                        vm.activePopover = vm.activePopover == .inVideoSearch ? .none : .inVideoSearch
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkle.magnifyingglass")
+                                .font(.system(size: 13, weight: .semibold))
+                            if showScenesLabel {
+                                Text("Scenes")
+                                    .font(.caption.weight(.semibold))
+                                    .fixedSize()
+                            }
+                        }
+                        .foregroundStyle(vm.activePopover == .inVideoSearch ? .black : VidplayerTheme.aiPeriwinkle)
+                        .padding(.horizontal, showScenesLabel ? 9 : 0)
+                        .frame(minWidth: 28, minHeight: 26)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(vm.activePopover == .inVideoSearch ? VidplayerTheme.accentPeach : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Search Scenes & Dialogue Inside Video (⌘F)")
+                    .popover(isPresented: Binding(
+                        get: { vm.activePopover == .inVideoSearch },
+                        set: { if !$0 { vm.activePopover = .none } }
+                    )) {
+                        inVideoSearchPopover(vm: vm)
+                    }
 
-                if ctrl.activeBackend == .avFoundation {
-                    AirPlayRoutePickerView(player: ctrl.avBackend.player)
-                        .frame(width: 28, height: 28)
-                        .help("AirPlay 2")
-                }
+                    topIconButton(
+                        icon: "captions.bubble",
+                        help: "Tracks, Subtitles & AI Voice",
+                        highlighted: vm.activePopover == .tracks
+                    ) {
+                        vm.activePopover = vm.activePopover == .tracks ? .none : .tracks
+                    }
+                    .popover(isPresented: Binding(
+                        get: { vm.activePopover == .tracks },
+                        set: { if !$0 { vm.activePopover = .none } }
+                    )) {
+                        tracksAndSpeechPopover(vm: vm, ctrl: ctrl)
+                    }
 
-                topPillButton(
-                    icon: vm.displayMode == .theater ? "rectangle.expand.vertical" : "rectangle.inset.filled",
-                    label: vm.displayMode.label
-                ) {
-                    vm.toggleDisplayMode()
-                }
+                    topIconButton(
+                        icon: "slider.horizontal.3",
+                        help: "Playback Tools, Audio & Handoff",
+                        highlighted: vm.activePopover == .tools
+                    ) {
+                        vm.activePopover = vm.activePopover == .tools ? .none : .tools
+                    }
+                    .popover(isPresented: Binding(
+                        get: { vm.activePopover == .tools },
+                        set: { if !$0 { vm.activePopover = .none } }
+                    )) {
+                        proToolsPopover(vm: vm)
+                    }
 
-                topPillButton(icon: "arrow.up.left.and.arrow.down.right", label: "Full") {
-                    vm.toggleNativeFullScreen()
-                }
+                    topIconButton(
+                        icon: "list.bullet.rectangle",
+                        help: "Up Next Queue (Q)",
+                        highlighted: vm.showQueueSidebar
+                    ) {
+                        vm.toggleQueueSidebar()
+                    }
 
-                topPillButton(icon: "captions.bubble", label: "Tracks & AI") {
-                    vm.activePopover = vm.activePopover == .tracks ? .none : .tracks
-                }
-                .popover(isPresented: Binding(
-                    get: { vm.activePopover == .tracks },
-                    set: { if !$0 { vm.activePopover = .none } }
-                )) {
-                    tracksAndSpeechPopover(vm: vm, ctrl: ctrl)
-                }
+                    if showOverflow {
+                        Menu {
+                            if !showMedium {
+                                Button {
+                                    vm.toggleNativePiP()
+                                } label: {
+                                    Label(
+                                        ctrl.isPiPActive || vm.isAlwaysOnTop ? "Exit PiP / Float on Top" : "Picture in Picture (P)",
+                                        systemImage: ctrl.isPiPActive ? "pip.exit" : "pip.enter"
+                                    )
+                                }
 
-                topPillButton(icon: "slider.horizontal.3", label: "Tools") {
-                    vm.activePopover = vm.activePopover == .tools ? .none : .tools
-                }
-                .popover(isPresented: Binding(
-                    get: { vm.activePopover == .tools },
-                    set: { if !$0 { vm.activePopover = .none } }
-                )) {
-                    proToolsPopover(vm: vm)
-                }
+                                Button {
+                                    vm.toggleNativeFullScreen()
+                                } label: {
+                                    Label(
+                                        isFullscreenWindow ? "Exit Fullscreen (F)" : "Enter Fullscreen (F)",
+                                        systemImage: isFullscreenWindow ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                                    )
+                                }
 
-                topPillButton(icon: "list.bullet.rectangle", label: "Queue", highlighted: vm.showQueueSidebar) {
-                    vm.toggleQueueSidebar()
+                                Divider()
+                            }
+
+                            Button {
+                                vm.toggleTranscriptSidebar()
+                            } label: {
+                                Label(
+                                    vm.showTranscriptSidebar ? "Hide CueJump Sidebar" : "Subtitle CueJump (C)",
+                                    systemImage: "text.quote"
+                                )
+                            }
+
+                            Button {
+                                vm.toggleMediaInfoHUD()
+                            } label: {
+                                Label(
+                                    vm.showMediaInfoHUD ? "Hide Media Info HUD" : "Media Info HUD (I)",
+                                    systemImage: "info.circle"
+                                )
+                            }
+
+                            Button {
+                                vm.toggleDisplayMode()
+                            } label: {
+                                Label(
+                                    vm.displayMode == .theater ? "Edge-to-Edge Mode (T)" : "Theater Mode (T)",
+                                    systemImage: vm.displayMode == .theater ? "rectangle.expand.vertical" : "rectangle.inset.filled"
+                                )
+                            }
+
+                            if !isStandaloneWindow, let activeVideo = vm.currentVideo {
+                                Divider()
+                                Button {
+                                    let urlStr = activeVideo.urlString
+                                    container.closePlayer()
+                                    openWindow(id: "standalone-player", value: urlStr)
+                                } label: {
+                                    Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(VidplayerTheme.onSurface)
+                                .frame(width: 28, height: 26)
+                                .contentShape(Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("More Player Controls")
+                    }
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 30)
-        .padding(.bottom, 14)
+        .padding(.horizontal, 18)
+        .padding(.top, isFullscreenWindow ? 16 : 34)
+        .padding(.bottom, 16)
         .background(
-            LinearGradient(colors: [Color.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
+            LinearGradient(
+                colors: [Color.black.opacity(0.82), Color.black.opacity(0.36), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         )
     }
 
-    private func topPillButton(icon: String, label: String, highlighted: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(label, systemImage: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(highlighted ? .black : VidplayerTheme.onSurface)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(
-                    Capsule().fill(highlighted ? VidplayerTheme.accentPeach : Color.black.opacity(0.62))
+    private func glassCluster<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 3) {
+            content()
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 32)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.black.opacity(0.58))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                 )
+        )
+    }
+
+    private func topIconButton(
+        icon: String,
+        help: String,
+        highlighted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(highlighted ? .black : VidplayerTheme.onSurface)
+                .frame(width: 28, height: 26)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(highlighted ? VidplayerTheme.accentPeach : Color.clear)
+                )
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(help)
     }
 
     // MARK: - Bottom Control Dock (Centered Play/Pause Bar + Thumb-Tracking Preview Scrubber)
