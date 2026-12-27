@@ -37,6 +37,7 @@ public final class AppContainer {
 
     private let directoryWatcher = DirectoryWatcher()
     private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private let standalonePlayers = NSHashTable<AnyObject>.weakObjects()
 
     public init() {
         let container: ModelContainer
@@ -120,7 +121,7 @@ public final class AppContainer {
 
     public func makeStandalonePlayerViewModel() -> PlayerViewModel {
         let controller = AdaptivePlaybackController()
-        return PlayerViewModel(
+        let vm = PlayerViewModel(
             controller: controller,
             repository: repository,
             preferences: preferences,
@@ -130,6 +131,23 @@ public final class AppContainer {
             networkMedia: networkMedia,
             linkClient: linkClient
         )
+        standalonePlayers.add(vm)
+        return vm
+    }
+
+    public func stopAllPlayback() {
+        hoverPreview.stopPreview()
+        if isPlayerPresented {
+            closePlayer()
+        } else {
+            playerVM.close()
+        }
+        for obj in standalonePlayers.allObjects {
+            if let vm = obj as? PlayerViewModel {
+                vm.close()
+            }
+        }
+        standalonePlayers.removeAllObjects()
     }
 
     public func pairRemoteDevice(baseUrl: String, pin: String) async throws -> VidplayerLinkPeer {

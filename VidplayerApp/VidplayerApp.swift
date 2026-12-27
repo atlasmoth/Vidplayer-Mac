@@ -5,6 +5,7 @@ import VidplayerFeatures
 @MainActor
 final class VidplayerAppDelegate: NSObject, NSApplicationDelegate {
     var onOpenURLs: (([URL]) -> Void)?
+    var onWillTerminate: (() -> Void)?
     private var pendingURLs: [URL] = []
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -13,6 +14,10 @@ final class VidplayerAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             pendingURLs.append(contentsOf: urls)
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 
     func drainPendingURLs() -> [URL] {
@@ -39,6 +44,9 @@ struct VidplayerApp: App {
                 .onAppear {
                     appDelegate.onOpenURLs = { [container] urls in
                         container.handleExternalURLs(urls)
+                    }
+                    appDelegate.onWillTerminate = { [container] in
+                        container.stopAllPlayback()
                     }
                     let queued = appDelegate.drainPendingURLs()
                     if !queued.isEmpty {
@@ -214,6 +222,7 @@ struct VidplayerApp: App {
             }
             Divider()
             Button("Quit Vidplayer") {
+                container.stopAllPlayback()
                 NSApp.terminate(nil)
             }
         }
