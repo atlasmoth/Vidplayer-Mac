@@ -293,6 +293,19 @@ public struct CinemaPlayerView: View {
         }
         .onDisappear {
             removeKeyMonitor()
+            if isStandaloneWindow {
+                vm.close()
+            } else if hostingWindow == nil || hostingWindow?.isVisible == false {
+                container.closePlayer()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            guard let closingWindow = note.object as? NSWindow else { return }
+            if let hostWin = hostingWindow, closingWindow === hostWin {
+                closeCurrentPlayer()
+            } else if !isStandaloneWindow && hostingWindow == nil && closingWindow.identifier?.rawValue.contains("standalone-player") != true {
+                closeCurrentPlayer()
+            }
         }
         .onChange(of: vm.currentVideo?.id) { _, _ in
             DispatchQueue.main.async {
@@ -451,35 +464,28 @@ public struct CinemaPlayerView: View {
     private func topOverlay(vm: PlayerViewModel, ctrl: AdaptivePlaybackController) -> some View {
         let showExtended = stageWidth >= 1060
         let showMedium = stageWidth >= 820
-        let showBackLabel = stageWidth >= 720
         let showScenesLabel = stageWidth >= 980
         let showOverflow = !showExtended
 
-        return HStack(spacing: 10) {
-            // Left: Back to Library (hidden in standalone windows where macOS traffic lights close it) + Title
+        return HStack(spacing: 12) {
+            // Left: Circular arrow button to return to Library (hidden in standalone windows)
             if !isStandaloneWindow {
                 Button {
                     closeCurrentPlayer()
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
-                        if showBackLabel {
-                            Text("Library")
-                                .font(.callout.weight(.semibold))
-                                .fixedSize()
-                        }
-                    }
-                    .foregroundStyle(VidplayerTheme.onSurface)
-                    .padding(.horizontal, showBackLabel ? 12 : 0)
-                    .frame(minWidth: 32, minHeight: 32)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.black.opacity(0.58))
-                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-                    )
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VidplayerTheme.onSurface)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Circle()
+                                .fill(Color.black.opacity(0.58))
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(2)
                 .help("Back to Library (Esc)")
             }
 
@@ -506,10 +512,7 @@ public struct CinemaPlayerView: View {
                 }
                 .lineLimit(1)
             }
-            .frame(minWidth: 80, alignment: .leading)
-            .layoutPriority(1)
-
-            Spacer(minLength: 10)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             // Right: Unified 32pt frosted-glass control clusters that adapt cleanly to any width
             HStack(spacing: 8) {
@@ -722,9 +725,11 @@ public struct CinemaPlayerView: View {
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, isFullscreenWindow ? 16 : 34)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.top, isFullscreenWindow ? 16 : 36)
         .padding(.bottom, 16)
         .background(
             LinearGradient(

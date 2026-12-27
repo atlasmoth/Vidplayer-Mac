@@ -685,7 +685,7 @@ public struct LibraryShellView: View {
             }
             .padding(.horizontal, 11)
             .frame(height: 32)
-            .frame(minWidth: 180, idealWidth: 340, maxWidth: 420)
+            .frame(minWidth: 160, idealWidth: 340, maxWidth: 420)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(VidplayerTheme.surface)
@@ -694,9 +694,8 @@ public struct LibraryShellView: View {
                             .strokeBorder(isSearchFocused ? VidplayerTheme.accentPeach.opacity(0.65) : VidplayerTheme.hairline, lineWidth: 1)
                     )
             )
-            .layoutPriority(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
             // Right Controls — unified 32pt height, cohesive surface grammar, zero overflow
             HStack(spacing: 8) {
@@ -940,8 +939,10 @@ public struct LibraryShellView: View {
                 .help("AI Hub · Visual Search & Voice Packs (⌘⇧K)")
             }
             .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
         }
-        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 22)
         .padding(.top, 10)
         .padding(.bottom, 10)
         .background(VidplayerTheme.surfaceLow)
