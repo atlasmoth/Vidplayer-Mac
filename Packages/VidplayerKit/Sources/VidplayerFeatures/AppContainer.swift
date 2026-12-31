@@ -150,6 +150,12 @@ public final class AppContainer {
         standalonePlayers.removeAllObjects()
     }
 
+    public func handleWillTerminate() {
+        stopAllPlayback()
+        indexCoordinator.pauseIndexing()
+        DockProgressController.shared.clearAll()
+    }
+
     public func pairRemoteDevice(baseUrl: String, pin: String) async throws -> VidplayerLinkPeer {
         let peer = try await linkClient.pair(baseUrl: baseUrl, pin: pin)
         let source = MediaSource(

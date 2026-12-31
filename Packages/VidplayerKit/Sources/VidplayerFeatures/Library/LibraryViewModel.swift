@@ -845,15 +845,23 @@ public final class LibraryViewModel {
             processed: 0,
             total: snapshot.count
         )
+        DockProgressController.shared.update(taskId: "duplicate_scan", progress: nil, active: true)
         Task { [weak self] in
             guard let self else { return }
             let groups = await indexCoordinator.findPerceptualDuplicates(videos: snapshot) { [weak self] progress in
                 Task { @MainActor in
                     self?.duplicateScanProgress = progress
+                    if progress.isScanning {
+                        let frac: Double? = progress.total > 0 ? Double(progress.processed) / Double(progress.total) : nil
+                        DockProgressController.shared.update(taskId: "duplicate_scan", progress: frac, active: true)
+                    } else {
+                        DockProgressController.shared.clear(taskId: "duplicate_scan")
+                    }
                 }
             }
             duplicateGroups = groups
             duplicateScanProgress = DuplicateScanProgress(isScanning: false, stageLabel: "Done", processed: snapshot.count, total: snapshot.count)
+            DockProgressController.shared.clear(taskId: "duplicate_scan")
             // Pre-select ONLY 100% SHA-256 exact duplicate extras by default for safety
             var autoSelected: Set<String> = []
             for group in groups where group.kind == .exactHash {

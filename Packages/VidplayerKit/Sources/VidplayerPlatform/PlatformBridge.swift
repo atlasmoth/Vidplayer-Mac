@@ -434,3 +434,171 @@ public final class PlayerScrollMonitor {
         }
     }
 }
+
+/// Manages a native macOS Dock icon progress bar (`NSApplication.shared.dockTile`)
+/// across multiple concurrent background operations (indexing, model downloads, scans).
+@MainActor
+public final class DockProgressController {
+    public static let shared = DockProgressController()
+
+    private struct TaskEntry {
+        var progress: Double? // nil = indeterminate
+    }
+
+    private var activeTasks: [String: TaskEntry] = [:]
+    private var lastRenderedProgress: Double?
+    private var lastRenderedIndeterminate: Bool = false
+    private var lastRenderTime: Date = .distantPast
+    private var dockView: DockProgressTileView?
+
+    private init() {}
+
+    /// Updates or registers a background task's progress in `[0, 1]` (or `nil` for indeterminate).
+    public func update(taskId: String, progress: Double?, active: Bool = true) {
+        guard active else {
+            clear(taskId: taskId)
+            return
+        }
+        let clamped = progress.map { min(max($0, 0.0), 1.0) }
+        activeTasks[taskId] = TaskEntry(progress: clamped)
+        refreshDockTile(force: false)
+    }
+
+    /// Removes a completed/cancelled task; restores the standard app icon when no tasks remain.
+    public func clear(taskId: String) {
+        guard activeTasks.removeValue(forKey: taskId) != nil else { return }
+        refreshDockTile(force: true)
+    }
+
+    /// Clears all active tasks and restores the default app icon immediately.
+    public func clearAll() {
+        guard !activeTasks.isEmpty || dockView != nil else { return }
+        activeTasks.removeAll()
+        refreshDockTile(force: true)
+    }
+
+    private func refreshDockTile(force: Bool) {
+        guard let app = NSApp else { return }
+        let dockTile = app.dockTile
+
+        guard !activeTasks.isEmpty else {
+            if dockTile.contentView != nil || dockView != nil {
+                dockTile.contentView = nil
+                dockTile.display()
+                dockView = nil
+                lastRenderedProgress = nil
+                lastRenderedIndeterminate = false
+            }
+            return
+        }
+
+        // Prefer determinate tasks (average if multiple); fall back to indeterminate.
+        let determinates = activeTasks.values.compactMap(\.progress)
+        let aggregateProgress: Double? = determinates.isEmpty
+            ? nil
+            : determinates.reduce(0, +) / Double(determinates.count)
+        let isIndeterminate = aggregateProgress == nil
+
+        let now = Date.now
+        if !force && dockView != nil && isIndeterminate == lastRenderedIndeterminate {
+            if let cur = aggregateProgress, let prev = lastRenderedProgress {
+                if abs(cur - prev) < 0.005 && now.timeIntervalSince(lastRenderTime) < 0.25 {
+                    return
+                }
+            } else if now.timeIntervalSince(lastRenderTime) < 0.25 {
+                return
+            }
+        }
+
+        let size = dockTile.size
+        let view: DockProgressTileView
+        if let existing = dockView, existing.frame.size == size {
+            view = existing
+        } else {
+            view = DockProgressTileView(frame: NSRect(origin: .zero, size: size))
+            dockView = view
+        }
+        view.iconImage = app.applicationIconImage
+        view.progress = aggregateProgress
+        if dockTile.contentView !== view {
+            dockTile.contentView = view
+        }
+        view.needsDisplay = true
+        dockTile.display()
+
+        lastRenderedProgress = aggregateProgress
+        lastRenderedIndeterminate = isIndeterminate
+        lastRenderTime = now
+    }
+}
+
+private final class DockProgressTileView: NSView {
+    var iconImage: NSImage?
+    var progress: Double?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let bounds = self.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        if let iconImage {
+            iconImage.draw(
+                in: bounds,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
+
+        let barHeight = max(12, bounds.height * 0.12)
+        let horizontalInset = bounds.width * 0.08
+        let bottomInset = bounds.height * 0.08
+        let trackRect = NSRect(
+            x: horizontalInset,
+            y: bottomInset,
+            width: bounds.width - horizontalInset * 2,
+            height: barHeight
+        )
+        let trackRadius = barHeight * 0.5
+
+        // High-contrast translucent dark capsule track (readable on light & dark docks)
+        let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: trackRadius, yRadius: trackRadius)
+        NSColor(white: 0.06, alpha: 0.86).setFill()
+        trackPath.fill()
+
+        NSColor(white: 1.0, alpha: 0.28).setStroke()
+        trackPath.lineWidth = max(1.0, bounds.height * 0.01)
+        trackPath.stroke()
+
+        // Inner progress bar fill
+        let innerPad = max(2.0, barHeight * 0.18)
+        let innerMaxWidth = max(0, trackRect.width - innerPad * 2)
+        let innerHeight = max(4.0, trackRect.height - innerPad * 2)
+        let innerRadius = innerHeight * 0.5
+
+        let fillRect: NSRect
+        if let progress {
+            let clamped = min(max(progress, 0.0), 1.0)
+            let fillWidth = max(innerHeight, innerMaxWidth * CGFloat(clamped))
+            fillRect = NSRect(
+                x: trackRect.minX + innerPad,
+                y: trackRect.minY + innerPad,
+                width: min(innerMaxWidth, fillWidth),
+                height: innerHeight
+            )
+        } else {
+            // Indeterminate centered capsule segment
+            let segWidth = innerMaxWidth * 0.35
+            fillRect = NSRect(
+                x: trackRect.minX + innerPad + (innerMaxWidth - segWidth) * 0.5,
+                y: trackRect.minY + innerPad,
+                width: segWidth,
+                height: innerHeight
+            )
+        }
+
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: innerRadius, yRadius: innerRadius)
+        NSColor.controlAccentColor.setFill()
+        fillPath.fill()
+    }
+}

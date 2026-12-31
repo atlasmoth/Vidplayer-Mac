@@ -46,7 +46,7 @@ struct VidplayerApp: App {
                         container.handleExternalURLs(urls)
                     }
                     appDelegate.onWillTerminate = { [container] in
-                        container.stopAllPlayback()
+                        container.handleWillTerminate()
                     }
                     let queued = appDelegate.drainPendingURLs()
                     if !queued.isEmpty {
