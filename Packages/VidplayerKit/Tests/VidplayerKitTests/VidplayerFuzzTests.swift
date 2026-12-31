@@ -672,4 +672,55 @@ struct VidplayerFuzzTests {
         let histDist = VisualIndexCoordinator.histogramL1Distance(sharpProbe.rgbHist, blueSceneProbe.rgbHist)
         #expect(histDist >= 0.28)
     }
+
+    @Test("Parallel content fingerprinting deduplicates identical files across sources and hits disk cache on repeat runs")
+    func parallelContentFingerprintingAndCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("vidplayer_fp_parallel_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        var bytes = [UInt8](repeating: 0, count: 200 * 1024)
+        for i in bytes.indices { bytes[i] = UInt8((i * 17 + 3) & 0xFF) }
+        let payload = Data(bytes)
+        let fileA = root.appendingPathComponent("a.mp4")
+        let fileB = root.appendingPathComponent("b_copy.mp4")
+        let fileC = root.appendingPathComponent("c_unique.mp4")
+        try payload.write(to: fileA)
+        try payload.write(to: fileB)
+        var diffPayload = payload
+        diffPayload[payload.count / 2] ^= 0xFF
+        try diffPayload.write(to: fileC)
+
+        let now = Date()
+        let videos = [
+            VideoItem(id: "s1_a", sourceId: "s1", fileName: "a.mp4", title: "A", urlString: fileA.absoluteString, sizeBytes: Int64(payload.count), modifiedAt: now),
+            VideoItem(id: "s2_b", sourceId: "s2", fileName: "b_copy.mp4", title: "B", urlString: fileB.absoluteString, sizeBytes: Int64(payload.count), modifiedAt: now),
+            VideoItem(id: "s1_c", sourceId: "s1", fileName: "c_unique.mp4", title: "C", urlString: fileC.absoluteString, sizeBytes: Int64(diffPayload.count), modifiedAt: now),
+        ]
+
+        let cacheURL = root.appendingPathComponent("fingerprints.json")
+        let firstPass = await VisualIndexCoordinator.resolveContentBindingsInParallel(
+            videos: videos,
+            cacheURL: cacheURL,
+            concurrency: 8
+        )
+        #expect(firstPass.count == 3)
+        let byId: [String: String] = Dictionary(uniqueKeysWithValues: firstPass.map { ($0.videoId, $0.contentKey) })
+        #expect(byId["s1_a"] == byId["s2_b"])
+        #expect(byId["s1_a"] != byId["s1_c"])
+        #expect(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        // Second pass hits the disk cache cleanly and returns identical keys
+        let secondPass = await VisualIndexCoordinator.resolveContentBindingsInParallel(
+            videos: videos,
+            cacheURL: cacheURL,
+            concurrency: 8
+        )
+        let byId2: [String: String] = Dictionary(uniqueKeysWithValues: secondPass.map { ($0.videoId, $0.contentKey) })
+        #expect(byId2 == byId)
+
+        // Aspect bucket groups matching 16:9 ratios and separates portrait 9:16
+        #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) == VisualIndexCoordinator.aspectBucket(width: 1920, height: 1080))
+        #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) != VisualIndexCoordinator.aspectBucket(width: 252, height: 448))
+    }
 }

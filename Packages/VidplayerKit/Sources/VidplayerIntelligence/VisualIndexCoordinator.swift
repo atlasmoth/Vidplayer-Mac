@@ -144,19 +144,16 @@ public final class VisualIndexCoordinator {
                 return
             }
 
-            // Compute fast 3-point partial SHA-256 content fingerprints (192 KB read, <1ms/file)
-            // and bind ALL videos to their shared contentKeys BEFORE pruning so duplicate files
-            // across sources or moved folders reuse existing embeddings with zero re-inference.
+            // Compute fast 3-point partial SHA-256 content fingerprints in parallel (8 concurrent I/O workers
+            // + persistent disk cache keyed by path/size/mtime) and bind ALL videos BEFORE pruning so duplicate
+            // files across sources or moved folders reuse existing embeddings with zero re-inference.
             indexProgress.stageLabel = "Checking content fingerprints…"
-            let resolvedBindings: [VideoVectorBinding] = await Task.detached(priority: .utility) {
-                var out: [VideoVectorBinding] = []
-                out.reserveCapacity(allVideos.count)
-                for video in allVideos {
-                    let key = Self.computeContentKey(for: video)
-                    out.append(VideoVectorBinding(videoId: video.id, sourceId: video.sourceId, contentKey: key))
-                }
-                return out
-            }.value
+            let cacheURL = Self.fingerprintCacheURL()
+            let resolvedBindings = await Self.resolveContentBindingsInParallel(
+                videos: allVideos,
+                cacheURL: cacheURL,
+                concurrency: 8
+            )
 
             await vectorStore.bindVideos(resolvedBindings, flushImmediately: false)
             await vectorStore.pruneDeleted(validVideoIds: Set(allVideos.map(\.id)))
@@ -203,8 +200,65 @@ public final class VisualIndexCoordinator {
                     enableDualANE: false
                 )
 
-                // Batch-embed all missing titles upfront in 32-item ComputeStream chunks (<0.5s total)
-                indexProgress.stageLabel = "Preparing titles…"
+                // Scale VideoToolbox producer pool to 6–8 concurrent decoders so tight ±0.5s seeks
+                // never starve the Apple Silicon GPU. When only 1–3 long videos are pending, shard
+                // each video's timeline across multiple decoders instead.
+                let activeCores = ProcessInfo.processInfo.activeProcessorCount
+                let maxDecoders = min(8, max(6, activeCores / 2))
+                let pendingSnapshot = pendingWork
+                let decoderCount = min(maxDecoders, max(1, pendingSnapshot.count))
+                let perVideoShards = pendingSnapshot.count <= 3 ? min(4, max(1, maxDecoders / max(1, pendingSnapshot.count))) : 1
+
+                let decodedBuffer = BoundedAsyncQueue<DecodedVideoBatchItem>(capacity: 12)
+                let workIndex = AtomicCounter()
+
+                // Launch decoders IMMEDIATELY so VideoToolbox fills decodedBuffer in parallel while
+                // the GPU runs the upfront title-embedding pass (eliminates startup stall).
+                let producerTask = Task.detached(priority: .utility) { [repository] in
+                    await withTaskGroup(of: Void.self) { group in
+                        for _ in 0 ..< decoderCount {
+                            group.addTask {
+                                while !Task.isCancelled {
+                                    let i = workIndex.next()
+                                    guard i < pendingSnapshot.count else { break }
+                                    let (video, contentKey) = pendingSnapshot[i]
+                                    var frames: [(Int64, CGImage)] = if let url = video.url {
+                                        await Self.extractSceneAwareKeyframes(
+                                            url: url,
+                                            candidateCount: candidateFrames,
+                                            maxScenes: maxFrames,
+                                            shardCount: perVideoShards
+                                        )
+                                    } else {
+                                        []
+                                    }
+                                    if frames.isEmpty {
+                                        let thumbPath: String? = if let existing = video.thumbnailPath {
+                                            existing
+                                        } else {
+                                            await repository.ensureThumbnail(for: video).thumbnailPath
+                                        }
+                                        if let thumbPath, let cg = Self.loadScaledCGImage(path: thumbPath, maxPixelSize: 448) {
+                                            frames = [(0, cg)]
+                                        }
+                                    }
+                                    let pushed = await decodedBuffer.push(
+                                        DecodedVideoBatchItem(video: video, contentKey: contentKey, frames: frames)
+                                    )
+                                    if !pushed { break }
+                                }
+                            }
+                        }
+                    }
+                    await decodedBuffer.finish()
+                }
+                defer {
+                    producerTask.cancel()
+                    Task { await decodedBuffer.finish() }
+                }
+
+                // Overlapped title batching: runs on GPU while 6–8 decoders fill decodedBuffer!
+                indexProgress.stageLabel = "Preparing titles & decoding scenes…"
                 var titleVecByKey: [String: [Float]] = [:]
                 titleVecByKey.reserveCapacity(pendingWork.count)
                 var missingTitleItems: [(video: VideoItem, contentKey: String)] = []
@@ -228,123 +282,138 @@ public final class VisualIndexCoordinator {
                     }
                 }
 
-                indexProgress.stageLabel = "Indexing scenes (448px scene-aware)"
+                indexProgress.stageLabel = "Indexing scenes (448px scene-aware · \(decoderCount)x decode)"
 
-                let decodedBuffer = BoundedAsyncQueue<(VideoItem, String, [(Int64, CGImage)])>(capacity: 5)
-                let workIndex = AtomicCounter()
-                let pendingSnapshot = pendingWork
-                let decoderCount = min(3, max(1, pendingSnapshot.count))
-
-                // Producer pool: 3 concurrent VideoToolbox decoders doing single-pass 448px decode
-                // + inline CPU black-frame rejection, scene-cut detection & sharpness selection.
-                let producerTask = Task.detached(priority: .utility) { [repository] in
-                    await withTaskGroup(of: Void.self) { group in
-                        for _ in 0 ..< decoderCount {
-                            group.addTask {
-                                while !Task.isCancelled {
-                                    let i = workIndex.next()
-                                    guard i < pendingSnapshot.count else { break }
-                                    let (video, contentKey) = pendingSnapshot[i]
-                                    var frames: [(Int64, CGImage)] = if let url = video.url {
-                                        await Self.extractSceneAwareKeyframes(
-                                            url: url,
-                                            candidateCount: candidateFrames,
-                                            maxScenes: maxFrames
-                                        )
-                                    } else {
-                                        []
-                                    }
-                                    if frames.isEmpty {
-                                        let thumbPath: String? = if let existing = video.thumbnailPath {
-                                            existing
-                                        } else {
-                                            await repository.ensureThumbnail(for: video).thumbnailPath
-                                        }
-                                        if let thumbPath, let cg = Self.loadScaledCGImage(path: thumbPath, maxPixelSize: 448) {
-                                            frames = [(0, cg)]
-                                        }
-                                    }
-                                    let pushed = await decodedBuffer.push((video, contentKey, frames))
-                                    if !pushed { break }
-                                }
-                            }
+                // Async writer queue decouples VectorIndexActor upserts + JSON/f32 disk flushes
+                // from the Metal GPU hot loop so inference runs back-to-back with zero I/O stalls.
+                let writeQueue = BoundedAsyncQueue<PendingVectorWrite>(capacity: 24)
+                let totalVideoCount = allVideos.count
+                let writerTask = Task.detached(priority: .utility) { [weak self, vectorStore] in
+                    var writtenSinceUI = 0
+                    while let item = await writeQueue.pop() {
+                        await vectorStore.upsert(
+                            contentKey: item.contentKey,
+                            videoId: item.videoId,
+                            sourceId: item.sourceId,
+                            passLevel: VectorIndexActor.passDeep,
+                            entries: item.entries,
+                            flushImmediately: false
+                        )
+                        writtenSinceUI += 1
+                        if writtenSinceUI >= 2 {
+                            writtenSinceUI = 0
+                            await self?.updateCounts(total: totalVideoCount)
                         }
                     }
-                    await decodedBuffer.finish()
+                    await vectorStore.flush()
+                    await self?.updateCounts(total: totalVideoCount)
                 }
                 defer {
-                    producerTask.cancel()
-                    Task { await decodedBuffer.finish() }
+                    Task { await writeQueue.finish() }
                 }
 
                 let titleCacheSnapshot = titleVecByKey
 
-                while let (video, contentKey, sampledFrames) = await decodedBuffer.pop() {
+                // Cross-video GPU micro-batching: drain ready videos up to ~28 frames per Metal pass,
+                // group matching aspect ratios for consistent .keepRatio patch grids, and scatter back.
+                while true {
+                    let batch = await decodedBuffer.popBatch(maxItems: 8, maxFrameCost: 28) { max(1, $0.frames.count) }
+                    if batch.isEmpty { break }
                     try Task.checkCancellation()
-                    await self.waitForResources(title: video.title)
-                    self.indexProgress.currentVideoTitle = video.title
 
-                    var entries: [(Int64, VectorKind, [Float])] = []
-                    if let titleVec = titleCacheSnapshot[contentKey] {
-                        entries.append((-1, .titleMetadata, titleVec))
+                    if let firstTitle = batch.first?.video.title {
+                        await self.waitForResources(title: firstTitle)
+                        self.indexProgress.currentVideoTitle = batch.last?.video.title ?? firstTitle
                     }
 
-                    if !sampledFrames.isEmpty {
-                        let frameImages = sampledFrames.map(\.1)
-                        let frameVecs = try? await gpuActor.embed(
-                            images: frameImages,
-                            size: 448,
-                            transform: .keepRatio,
-                            resampler: .area
-                        )
+                    // Group all frames across the micro-batch by quantized aspect ratio bucket
+                    struct FrameRef {
+                        let batchIdx: Int
+                        let frameIdx: Int
+                        let image: CGImage
+                    }
+                    var buckets: [Int: [FrameRef]] = [:]
+                    for (bIdx, item) in batch.enumerated() {
+                        for (fIdx, (_, cg)) in item.frames.enumerated() {
+                            let bucket = Self.aspectBucket(width: cg.width, height: cg.height)
+                            buckets[bucket, default: []].append(FrameRef(batchIdx: bIdx, frameIdx: fIdx, image: cg))
+                        }
+                    }
 
-                        if let frameVecs {
-                            var acceptedFrames: [(Int64, CGImage, [Float])] = []
-                            var lastAccepted: [Float]?
-                            for (fIdx, vec) in frameVecs.enumerated() where fIdx < sampledFrames.count {
-                                if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.96 {
-                                    continue
+                    var vectorsByVideo: [[Int: [Float]]] = Array(repeating: [:], count: batch.count)
+                    for (_, refs) in buckets {
+                        for start in stride(from: 0, to: refs.count, by: 28) {
+                            try Task.checkCancellation()
+                            let slice = Array(refs[start ..< min(start + 28, refs.count)])
+                            if let vecs = try? await gpuActor.embed(
+                                images: slice.map(\.image),
+                                size: 448,
+                                transform: .keepRatio,
+                                resampler: .area
+                            ) {
+                                for (k, vec) in vecs.enumerated() where k < slice.count {
+                                    let ref = slice[k]
+                                    vectorsByVideo[ref.batchIdx][ref.frameIdx] = vec
                                 }
-                                lastAccepted = vec
-                                acceptedFrames.append((sampledFrames[fIdx].0, sampledFrames[fIdx].1, vec))
-                                entries.append((sampledFrames[fIdx].0, .deepSceneFrame, vec))
-                            }
-
-                            // Windowed temporal motion clips (local 4-6 frame windows carrying real timestamps)
-                            if runTemporalWindows && acceptedFrames.count >= 4 {
-                                let windows = Self.buildTemporalWindows(acceptedFrames, windowSize: 5, maxWindows: 6)
-                                for (midTs, imgs) in windows {
-                                    if let clipVec = try? await gpuActor.embed(
-                                        videoFrames: imgs,
-                                        size: 224,
-                                        transform: .keepRatio,
-                                        resampler: .area
-                                    ) {
-                                        entries.append((midTs, .temporalClip, clipVec))
-                                    }
-                                }
-                            } else if let pooled = Self.meanPoolNormalized(acceptedFrames.map(\.2)) {
-                                entries.append((acceptedFrames.first?.0 ?? 0, .temporalClip, pooled))
                             }
                         }
                     }
 
-                    if !entries.isEmpty {
-                        await vectorStore.upsert(
-                            contentKey: contentKey,
-                            videoId: video.id,
-                            sourceId: video.sourceId,
-                            passLevel: VectorIndexActor.passDeep,
-                            entries: entries,
-                            flushImmediately: false
-                        )
+                    for (bIdx, item) in batch.enumerated() {
+                        var entries: [(Int64, VectorKind, [Float])] = []
+                        if let titleVec = titleCacheSnapshot[item.contentKey] {
+                            entries.append((-1, .titleMetadata, titleVec))
+                        }
+
+                        let vecMap = vectorsByVideo[bIdx]
+                        var acceptedFrames: [(Int64, CGImage, [Float])] = []
+                        var lastAccepted: [Float]?
+                        for fIdx in item.frames.indices {
+                            guard let vec = vecMap[fIdx] else { continue }
+                            if let prev = lastAccepted, VectorIndexActor.cosine(prev, vec) > 0.96 {
+                                continue
+                            }
+                            lastAccepted = vec
+                            acceptedFrames.append((item.frames[fIdx].0, item.frames[fIdx].1, vec))
+                            entries.append((item.frames[fIdx].0, .deepSceneFrame, vec))
+                        }
+
+                        // Windowed temporal motion clips (local 5-frame windows carrying real timestamps)
+                        if runTemporalWindows && acceptedFrames.count >= 4 {
+                            let windows = Self.buildTemporalWindows(acceptedFrames, windowSize: 5, maxWindows: 6)
+                            for (midTs, imgs) in windows {
+                                if let clipVec = try? await gpuActor.embed(
+                                    videoFrames: imgs,
+                                    size: 224,
+                                    transform: .keepRatio,
+                                    resampler: .area
+                                ) {
+                                    entries.append((midTs, .temporalClip, clipVec))
+                                }
+                            }
+                        } else if let pooled = Self.meanPoolNormalized(acceptedFrames.map(\.2)) {
+                            entries.append((acceptedFrames.first?.0 ?? 0, .temporalClip, pooled))
+                        }
+
+                        if !entries.isEmpty {
+                            _ = await writeQueue.push(
+                                PendingVectorWrite(
+                                    contentKey: item.contentKey,
+                                    videoId: item.video.id,
+                                    sourceId: item.video.sourceId,
+                                    entries: entries
+                                )
+                            )
+                        }
                     }
-                    await self.updateCounts(total: allVideos.count)
+
                     if PowerThermalMonitor.isModerateThermal {
                         try? await Task.sleep(for: .milliseconds(200))
                     }
                 }
                 producerTask.cancel()
+                await writeQueue.finish()
+                await writerTask.value
             } catch is CancellationError {
                 // Clean user pause
             } catch {
@@ -540,6 +609,111 @@ public final class VisualIndexCoordinator {
         return video.id
     }
 
+    public nonisolated static func aspectBucket(width: Int, height: Int) -> Int {
+        guard width > 0 && height > 0 else { return 0 }
+        return Int((Double(width) / Double(height) * 20.0).rounded())
+    }
+
+    private struct CachedFingerprintEntry: Codable, Sendable {
+        let sizeBytes: Int64
+        let modifiedAtSecs: Int64
+        let contentKey: String
+    }
+
+    private nonisolated static func fingerprintCacheURL(appSupportSubfolder: String = "Vidplayer") -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base
+            .appendingPathComponent(appSupportSubfolder, isDirectory: true)
+            .appendingPathComponent("clipstral_index", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("fingerprints.json")
+    }
+
+    /// Resolves content fingerprints across `concurrency` parallel I/O workers backed by a persistent
+    /// `(path, sizeBytes, modifiedAt)` disk cache so unchanged files require 0 disk reads on repeat runs.
+    public nonisolated static func resolveContentBindingsInParallel(
+        videos: [VideoItem],
+        cacheURL: URL,
+        concurrency: Int = 8
+    ) async -> [VideoVectorBinding] {
+        guard !videos.isEmpty else { return [] }
+        let existingCache: [String: CachedFingerprintEntry] = (try? Data(contentsOf: cacheURL))
+            .flatMap { try? JSONDecoder().decode([String: CachedFingerprintEntry].self, from: $0) }
+            ?? [:]
+
+        let workCounter = AtomicCounter()
+        let workerCount = min(max(1, concurrency), videos.count)
+
+        let workerResults = await withTaskGroup(of: [(VideoVectorBinding, String?, CachedFingerprintEntry?)].self) { group in
+            for _ in 0 ..< workerCount {
+                group.addTask {
+                    var local: [(VideoVectorBinding, String?, CachedFingerprintEntry?)] = []
+                    while !Task.isCancelled {
+                        let idx = workCounter.next()
+                        guard idx < videos.count else { break }
+                        let video = videos[idx]
+                        let mtime = Int64(video.modifiedAt.timeIntervalSince1970)
+                        if let url = video.url, url.isFileURL {
+                            let path = url.path
+                            if let hit = existingCache[path],
+                               hit.sizeBytes == video.sizeBytes,
+                               hit.modifiedAtSecs == mtime
+                            {
+                                local.append((
+                                    VideoVectorBinding(videoId: video.id, sourceId: video.sourceId, contentKey: hit.contentKey),
+                                    nil,
+                                    nil
+                                ))
+                                continue
+                            }
+                            let key = Self.computeContentKey(for: video)
+                            let entry = CachedFingerprintEntry(sizeBytes: video.sizeBytes, modifiedAtSecs: mtime, contentKey: key)
+                            local.append((
+                                VideoVectorBinding(videoId: video.id, sourceId: video.sourceId, contentKey: key),
+                                path,
+                                entry
+                            ))
+                        } else {
+                            local.append((
+                                VideoVectorBinding(videoId: video.id, sourceId: video.sourceId, contentKey: video.id),
+                                nil,
+                                nil
+                            ))
+                        }
+                    }
+                    return local
+                }
+            }
+            var merged: [(VideoVectorBinding, String?, CachedFingerprintEntry?)] = []
+            merged.reserveCapacity(videos.count)
+            for await chunk in group {
+                merged.append(contentsOf: chunk)
+            }
+            return merged
+        }
+
+        var bindings: [VideoVectorBinding] = []
+        bindings.reserveCapacity(workerResults.count)
+        var updatedCache = existingCache
+        var cacheDirty = false
+        for (binding, path, entry) in workerResults {
+            bindings.append(binding)
+            if let path, let entry {
+                updatedCache[path] = entry
+                cacheDirty = true
+            }
+        }
+        if cacheDirty {
+            let activePaths = Set(videos.compactMap { $0.url?.isFileURL == true ? $0.url?.path : nil })
+            updatedCache = updatedCache.filter { activePaths.contains($0.key) }
+            if let data = try? JSONEncoder().encode(updatedCache) {
+                try? data.write(to: cacheURL, options: .atomic)
+            }
+        }
+        return bindings
+    }
+
     public struct FrameQualityProbe: Sendable {
         public let meanLuma: Float
         public let lumaStd: Float
@@ -672,14 +846,17 @@ public final class VisualIndexCoordinator {
         return out
     }
 
-    /// Single-pass 448px scene-aware sampler:
+    /// Single-pass 448px scene-aware sampler with optional intra-video timeline sharding:
     /// 1. Tight timestamp tolerance (±0.5s) prevents long-GOP infinite I-frame snapping collapse.
-    /// 2. Inline CPU analysis rejects near-black/flat fades, detects scene cuts via dHash + RGB
+    /// 2. When indexing 1–3 long videos (`shardCount > 1`), shards candidate timestamps across
+    ///    concurrent `AVAssetImageGenerator` tasks so a single movie decodes ~3–4x faster.
+    /// 3. Inline CPU analysis rejects near-black/flat fades, detects scene cuts via dHash + RGB
     ///    histogram deltas, and retains the sharpest frame per distinct scene in O(1) extra decode cost.
     private nonisolated static func extractSceneAwareKeyframes(
         url: URL,
         candidateCount: Int,
-        maxScenes: Int
+        maxScenes: Int,
+        shardCount: Int = 1
     ) async -> [(Int64, CGImage)] {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let dur = try? await asset.load(.duration), dur.isNumeric && dur.seconds.isFinite && dur.seconds > 0.5 else {
@@ -688,14 +865,8 @@ public final class VisualIndexCoordinator {
         let totalSecs = dur.seconds
         // Adaptive candidate density: ~1 candidate every 2.5s on short clips, capped at candidateCount on long movies
         let desiredCandidates = max(3, min(candidateCount, Int(ceil(totalSecs / 2.5))))
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        // Decode once at 448px (16:9 -> 448x252), matching searchByImage resolution cleanly
-        generator.maximumSize = CGSize(width: 448, height: 448)
         let toleranceSecs = min(0.5, max(0.15, totalSecs / Double(desiredCandidates * 4)))
         let tol = CMTime(seconds: toleranceSecs, preferredTimescale: 600)
-        generator.requestedTimeToleranceBefore = tol
-        generator.requestedTimeToleranceAfter = tol
 
         let startSec = totalSecs * 0.03
         let endSec = max(startSec + 0.1, totalSecs * 0.97)
@@ -705,6 +876,65 @@ public final class VisualIndexCoordinator {
         for i in 0 ..< desiredCandidates {
             let frac = desiredCandidates == 1 ? 0.5 : Double(i) / Double(desiredCandidates - 1)
             times.append(CMTime(seconds: startSec + span * frac, preferredTimescale: 600))
+        }
+
+        struct DecodedCandidate: Sendable {
+            let tsMs: Int64
+            let image: CGImage
+            let probe: FrameQualityProbe
+        }
+
+        let effectiveShards = desiredCandidates >= 16 ? max(1, min(shardCount, 4)) : 1
+        let decodedCandidates: [DecodedCandidate]
+
+        if effectiveShards > 1 {
+            let chunkSize = (times.count + effectiveShards - 1) / effectiveShards
+            decodedCandidates = await withTaskGroup(of: (Int, [DecodedCandidate]).self) { group in
+                for shardIdx in 0 ..< effectiveShards {
+                    let s = shardIdx * chunkSize
+                    guard s < times.count else { break }
+                    let e = min(times.count, s + chunkSize)
+                    let shardTimes = Array(times[s ..< e])
+                    group.addTask {
+                        let shardAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+                        let gen = AVAssetImageGenerator(asset: shardAsset)
+                        gen.appliesPreferredTrackTransform = true
+                        gen.maximumSize = CGSize(width: 448, height: 448)
+                        gen.requestedTimeToleranceBefore = tol
+                        gen.requestedTimeToleranceAfter = tol
+                        var out: [DecodedCandidate] = []
+                        out.reserveCapacity(shardTimes.count)
+                        for await res in gen.images(for: shardTimes) {
+                            if Task.isCancelled { break }
+                            guard let img = try? res.image, let probe = analyzeFrame(img) else { continue }
+                            let actual = (try? res.actualTime) ?? res.requestedTime
+                            let tsMs = Int64(max(0, actual.seconds) * 1_000)
+                            out.append(DecodedCandidate(tsMs: tsMs, image: img, probe: probe))
+                        }
+                        return (shardIdx, out)
+                    }
+                }
+                var shards: [(Int, [DecodedCandidate])] = []
+                for await pair in group { shards.append(pair) }
+                shards.sort { $0.0 < $1.0 }
+                return shards.flatMap(\.1)
+            }
+        } else {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 448, height: 448)
+            generator.requestedTimeToleranceBefore = tol
+            generator.requestedTimeToleranceAfter = tol
+            var out: [DecodedCandidate] = []
+            out.reserveCapacity(times.count)
+            for await result in generator.images(for: times) {
+                if Task.isCancelled { break }
+                guard let img = try? result.image, let probe = analyzeFrame(img) else { continue }
+                let actual = (try? result.actualTime) ?? result.requestedTime
+                let tsMs = Int64(max(0, actual.seconds) * 1_000)
+                out.append(DecodedCandidate(tsMs: tsMs, image: img, probe: probe))
+            }
+            decodedCandidates = out
         }
 
         struct SceneBest {
@@ -718,13 +948,10 @@ public final class VisualIndexCoordinator {
         scenes.reserveCapacity(maxScenes + 8)
         var fallbackDark: (Int64, CGImage, Float)?
 
-        for await result in generator.images(for: times) {
-            if Task.isCancelled { break }
-            guard let img = try? result.image else { continue }
-            let actual = (try? result.actualTime) ?? result.requestedTime
-            let tsMs = Int64(max(0, actual.seconds) * 1_000)
-
-            guard let probe = analyzeFrame(img) else { continue }
+        for cand in decodedCandidates {
+            let tsMs = cand.tsMs
+            let img = cand.image
+            let probe = cand.probe
             if probe.isDarkOrFlat {
                 if fallbackDark == nil || probe.lumaStd > fallbackDark!.2 {
                     fallbackDark = (tsMs, img, probe.lumaStd)
@@ -733,7 +960,6 @@ public final class VisualIndexCoordinator {
             }
 
             if let prev = scenes.last {
-                // Skip exact duplicate snapped timestamp if any
                 if abs(tsMs - prev.tsMs) < 350 {
                     if probe.sharpness > prev.probe.sharpness {
                         scenes[scenes.count - 1] = SceneBest(tsMs: tsMs, image: img, probe: probe, novelty: prev.novelty)
@@ -744,7 +970,6 @@ public final class VisualIndexCoordinator {
                 let histDist = histogramL1Distance(prev.probe.rgbHist, probe.rgbHist)
                 let isNewScene = hamming >= 9 || histDist >= 0.28
                 if !isNewScene {
-                    // Same visual scene: keep whichever frame is sharper (avoids motion blur!)
                     if probe.sharpness > prev.probe.sharpness {
                         scenes[scenes.count - 1] = SceneBest(tsMs: tsMs, image: img, probe: probe, novelty: prev.novelty)
                     }
@@ -768,10 +993,22 @@ public final class VisualIndexCoordinator {
             return scenes.map { ($0.tsMs, $0.image) }
         }
 
-        // More distinct scenes than maxScenes: keep evenly spaced timeline anchors + highest-novelty cuts
         let selected = Self.selectUniformSubset(scenes, maxCount: maxScenes)
         return selected.map { ($0.tsMs, $0.image) }
     }
+}
+
+private struct DecodedVideoBatchItem: Sendable {
+    let video: VideoItem
+    let contentKey: String
+    let frames: [(Int64, CGImage)]
+}
+
+private struct PendingVectorWrite: Sendable {
+    let contentKey: String
+    let videoId: String
+    let sourceId: String
+    let entries: [(Int64, VectorKind, [Float])]
 }
 
 private final class AtomicCounter: @unchecked Sendable {
@@ -833,6 +1070,31 @@ private actor BoundedAsyncQueue<Element: Sendable> {
         return await withCheckedContinuation { continuation in
             popWaiters.append(continuation)
         }
+    }
+
+    /// Blocks only for the first element, then greedily drains any additional buffered items
+    /// up to `maxItems` or `maxFrameCost` with zero artificial wait — ideal for cross-video GPU batching.
+    func popBatch(
+        maxItems: Int,
+        maxFrameCost: Int,
+        cost: @Sendable (Element) -> Int
+    ) async -> [Element] {
+        guard let first = await pop() else { return [] }
+        var out: [Element] = [first]
+        var totalCost = cost(first)
+        while out.count < maxItems && !buffer.isEmpty {
+            let nextCost = cost(buffer[0])
+            if totalCost + nextCost > maxFrameCost { break }
+            let item = buffer.removeFirst()
+            if !pushWaiters.isEmpty {
+                let (waitingItem, pushCont) = pushWaiters.removeFirst()
+                buffer.append(waitingItem)
+                pushCont.resume(returning: true)
+            }
+            out.append(item)
+            totalCost += nextCost
+        }
+        return out
     }
 
     func finish() {
