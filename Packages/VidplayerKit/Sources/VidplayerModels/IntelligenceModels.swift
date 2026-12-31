@@ -17,17 +17,25 @@ public enum VisualIndexDensity: String, Codable, Sendable, CaseIterable, Identif
 
     public var frameSummary: String {
         switch self {
-        case .fast: "4 scenes / video"
-        case .balanced: "8 scenes / video + 16f clip"
-        case .deep: "16 scenes / video + 16f clip"
+        case .fast: "Up to 8 sharp scenes / video"
+        case .balanced: "Up to 16 sharp scenes / video"
+        case .deep: "Up to 32 sharp scenes + motion windows"
         }
     }
 
     public var maxFramesPerVideo: Int {
         switch self {
-        case .fast: 4
-        case .balanced: 8
-        case .deep: 16
+        case .fast: 8
+        case .balanced: 16
+        case .deep: 32
+        }
+    }
+
+    public var candidateFramesPerVideo: Int {
+        switch self {
+        case .fast: 24
+        case .balanced: 48
+        case .deep: 80
         }
     }
 }
