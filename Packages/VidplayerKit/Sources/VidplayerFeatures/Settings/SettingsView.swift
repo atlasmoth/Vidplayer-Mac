@@ -141,11 +141,6 @@ public struct VidplayerSettingsView: View {
                 set: { val in update { $0.indexStage2PluggedInOnly = val } }
             ))
 
-            Toggle("Prefer Apple Neural Engine vision offload (`ane-fp16`)", isOn: Binding(
-                get: { prefs.preferNeuralEngineVision },
-                set: { val in update { $0.preferNeuralEngineVision = val } }
-            ))
-
             Section("Caches & History") {
                 Button("Clear Search History") {
                     container.libraryVM.clearSearchHistory()

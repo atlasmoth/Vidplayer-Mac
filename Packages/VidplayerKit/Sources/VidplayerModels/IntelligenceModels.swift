@@ -19,7 +19,7 @@ public enum VisualIndexDensity: String, Codable, Sendable, CaseIterable, Identif
         switch self {
         case .fast: "Up to 8 sharp scenes / video"
         case .balanced: "Up to 16 sharp scenes / video"
-        case .deep: "Up to 32 sharp scenes + motion windows"
+        case .deep: "Up to 32 sharp scenes / video"
         }
     }
 
@@ -40,34 +40,31 @@ public enum VisualIndexDensity: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
-public enum ClipstralModelStatus: String, Sendable {
+public enum VisualModelStatus: String, Sendable {
     case notDownloaded
     case downloading
     case ready
     case failed
 }
 
-public struct ClipstralModelState: Hashable, Sendable {
-    public var status: ClipstralModelStatus
-    public var variantID: String
-    public var aneVisionInstalled: Bool
+public struct VisualModelState: Hashable, Sendable {
+    public var status: VisualModelStatus
+    public var backendLabel: String
     public var downloadedBytes: Int64
     public var totalBytes: Int64
     public var activeAssetName: String?
     public var errorMessage: String?
 
     public init(
-        status: ClipstralModelStatus = .notDownloaded,
-        variantID: String = "gpu-int8-block32",
-        aneVisionInstalled: Bool = false,
+        status: VisualModelStatus = .notDownloaded,
+        backendLabel: String = "Metal GPU",
         downloadedBytes: Int64 = 0,
-        totalBytes: Int64 = 1_620_000_000,
+        totalBytes: Int64 = 387_800_000,
         activeAssetName: String? = nil,
         errorMessage: String? = nil
     ) {
         self.status = status
-        self.variantID = variantID
-        self.aneVisionInstalled = aneVisionInstalled
+        self.backendLabel = backendLabel
         self.downloadedBytes = downloadedBytes
         self.totalBytes = totalBytes
         self.activeAssetName = activeAssetName

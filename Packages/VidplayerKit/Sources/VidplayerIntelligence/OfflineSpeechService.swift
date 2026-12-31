@@ -330,22 +330,32 @@ public final class OfflineSpeechService: NSObject, AVSpeechSynthesizerDelegate {
             let srtText = Self.formatSRT(segments)
             try srtText.write(to: srtURL, atomically: true, encoding: .utf8)
 
-            // Index spoken quotes directly into Mistral Clipstral vector space for quote-to-timestamp search
+            // Index spoken quotes directly into EmbeddingGemma 2 vector space for quote-to-timestamp search
             if coordinator.modelState.status == .ready && !segments.isEmpty {
                 generationProgress = SubtitleGenerationProgress(
                     isGenerating: true,
                     fraction: 0.85,
-                    statusLabel: "Indexing spoken quotes into Mistral Clipstral…"
+                    statusLabel: "Indexing spoken quotes into EmbeddingGemma 2…"
                 )
-                let texts = segments.map(\.text)
-                if let vecs = try? await coordinator.engine.embedTexts(texts) {
-                    let quoteEntries = zip(segments, vecs).map { ($0.startMs, $1) }
-                    await coordinator.vectorStore.appendSpokenQuotes(
-                        videoId: video.id,
-                        sourceId: video.sourceId,
-                        entries: quoteEntries
-                    )
-                    await coordinator.refreshState()
+                let prompts = segments.map {
+                    EmbeddingGemmaEngine.documentPrompt(title: video.title, text: $0.text) ?? $0.text
+                }
+                if let vecs = try? await coordinator.engine.embedDocuments(prompts) {
+                    var quoteEntries: [(Int64, [Float])] = []
+                    quoteEntries.reserveCapacity(segments.count)
+                    for (seg, maybeVec) in zip(segments, vecs) {
+                        if let vec = maybeVec {
+                            quoteEntries.append((seg.startMs, vec))
+                        }
+                    }
+                    if !quoteEntries.isEmpty {
+                        await coordinator.vectorStore.appendSpokenQuotes(
+                            videoId: video.id,
+                            sourceId: video.sourceId,
+                            entries: quoteEntries
+                        )
+                        await coordinator.refreshState()
+                    }
                 }
             }
 

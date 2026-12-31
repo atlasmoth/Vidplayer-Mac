@@ -53,9 +53,9 @@ public struct VectorIndexStats: Hashable, Sendable {
 }
 
 public actor VectorIndexActor {
-    public static let dimension = 1024
-    /// Version 2: content-fingerprint shared vectors + uniform 448px `.keepRatio` scene-aware Clipstral sampling.
-    public static let currentSchemaVersion = 2
+    public static let dimension = 512
+    /// Version 3: EmbeddingGemma 2 (Text-Vision 440M · 512-d) with content-fingerprint shared vectors.
+    public static let currentSchemaVersion = 3
     public static let passFast: UInt8 = 1
     public static let passDeep: UInt8 = 2
 
@@ -83,7 +83,7 @@ public actor VectorIndexActor {
                 ?? FileManager.default.temporaryDirectory
             dir = base
                 .appendingPathComponent(appSupportSubfolder, isDirectory: true)
-                .appendingPathComponent("clipstral_index", isDirectory: true)
+                .appendingPathComponent("embeddinggemma_index", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.schemaURL = dir.appendingPathComponent("schema.json")
@@ -438,8 +438,8 @@ public actor VectorIndexActor {
         lockedSourceIds: Set<String>,
         excludeVideoId: String? = nil,
         queryIsText: Bool = true,
-        minScore: Float = 0.15,
-        limit: Int = 60
+        minScore: Float = 0.24,
+        limit: Int = 80
     ) -> [VisualSearchHit] {
         guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
         let normalizedQuery = Self.l2Normalize(queryVector)
@@ -532,9 +532,8 @@ public actor VectorIndexActor {
             accByKey[rec.contentKey] = acc
         }
 
-        let spokenMinThreshold: Float = 0.56
-        let titleOnlyMinThreshold: Float = 0.62
-
+        // EmbeddingGemma 2 unified 512-d fusion (matches Android's VectorIndexStore calibration):
+        // Visual frames, spoken quotes, and titles share one aligned transformer space.
         var results: [VisualSearchHit] = []
         results.reserveCapacity(accByKey.count)
 
@@ -549,34 +548,31 @@ public actor VectorIndexActor {
                     resolved = nil
                 }
             } else {
-                let hasVisual = acc.bestVisualScore >= minScore
-                let hasSpoken = acc.bestSpokenScore >= spokenMinThreshold
-                let hasStrongTitle = acc.bestTitleScore >= titleOnlyMinThreshold
+                let hasVisual = acc.bestVisualScore.isFinite
+                let hasTitle = acc.bestTitleScore.isFinite
+                let hasSpoken = acc.bestSpokenScore.isFinite
 
-                if !hasVisual && !hasSpoken && !hasStrongTitle {
-                    resolved = nil
+                let visualCombined: Float = if hasVisual && hasTitle {
+                    max(acc.bestVisualScore, acc.bestVisualScore * 0.82 + acc.bestTitleScore * 0.18)
+                } else if hasVisual {
+                    acc.bestVisualScore
                 } else {
-                    let calibratedSpoken: Float = hasSpoken
-                        ? 0.20 + min(max((acc.bestSpokenScore - spokenMinThreshold) / 0.34, 0), 1) * 0.18
-                        : -.infinity
+                    -.infinity
+                }
 
-                    let titleBoost: Float = acc.bestTitleScore > 0.48
-                        ? min(max((acc.bestTitleScore - 0.48) / 0.37, 0), 1) * 0.035
-                        : 0
+                let titleOnlyScore: Float = hasTitle ? acc.bestTitleScore * 0.92 : -.infinity
+                let spokenScore: Float = hasSpoken ? acc.bestSpokenScore : -.infinity
 
-                    if hasVisual {
-                        let visualFinal = acc.bestVisualScore + titleBoost
-                        if calibratedSpoken > visualFinal + 0.03 {
-                            resolved = (min(max(calibratedSpoken, 0), 1), acc.bestSpokenTimestampMs, .spokenQuote)
-                        } else {
-                            resolved = (min(max(visualFinal, 0), 1), acc.bestVisualTimestampMs, acc.bestVisualKind)
-                        }
-                    } else if hasSpoken {
-                        resolved = (min(max(calibratedSpoken, 0), 1), acc.bestSpokenTimestampMs, .spokenQuote)
-                    } else {
-                        let calibratedTitle = 0.14 + min(max((acc.bestTitleScore - titleOnlyMinThreshold) / 0.33, 0), 1) * 0.08
-                        resolved = (min(max(calibratedTitle, 0), 1), -1, .titleMetadata)
-                    }
+                if visualCombined >= minScore && visualCombined >= spokenScore - 0.02 {
+                    resolved = (min(max(visualCombined, 0), 1), acc.bestVisualTimestampMs, acc.bestVisualKind)
+                } else if spokenScore >= max(minScore, 0.34) && spokenScore > visualCombined + 0.02 {
+                    resolved = (min(max(spokenScore, 0), 1), acc.bestSpokenTimestampMs, .spokenQuote)
+                } else if !hasVisual && titleOnlyScore >= max(minScore, 0.32) {
+                    resolved = (min(max(titleOnlyScore, 0), 1), -1, .titleMetadata)
+                } else if visualCombined >= minScore {
+                    resolved = (min(max(visualCombined, 0), 1), acc.bestVisualTimestampMs, acc.bestVisualKind)
+                } else {
+                    resolved = nil
                 }
             }
 
@@ -602,7 +598,7 @@ public actor VectorIndexActor {
     public func searchWithinVideo(
         videoId: String,
         queryVector: [Float],
-        minScore: Float = 0.14,
+        minScore: Float = 0.20,
         limit: Int = 20
     ) -> [VisualSearchHit] {
         guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
@@ -617,7 +613,7 @@ public actor VectorIndexActor {
         }
         guard !matchingRecords.isEmpty else { return [] }
 
-        let spokenMin: Float = 0.55
+        let spokenMin: Float = max(minScore, 0.32)
         var hits: [VisualSearchHit] = []
         for rec in matchingRecords {
             let start = rec.offset * Self.dimension
@@ -630,11 +626,10 @@ public actor VectorIndexActor {
             guard dot.isFinite else { continue }
             if rec.kind == .spokenQuote {
                 if dot >= spokenMin {
-                    let calibrated = 0.20 + min(max((dot - spokenMin) / 0.35, 0), 1) * 0.18
                     hits.append(
                         VisualSearchHit(
                             videoId: videoId,
-                            score: calibrated,
+                            score: min(max(dot, 0), 1),
                             matchedTimestampMs: rec.timestampMs,
                             kind: rec.kind
                         )
@@ -644,7 +639,7 @@ public actor VectorIndexActor {
                 hits.append(
                     VisualSearchHit(
                         videoId: videoId,
-                        score: dot,
+                        score: min(max(dot, 0), 1),
                         matchedTimestampMs: rec.timestampMs,
                         kind: rec.kind
                     )

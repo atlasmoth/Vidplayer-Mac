@@ -246,8 +246,6 @@ public struct SmartAIHubSheetView: View {
     @Environment(\.dismiss) private var dismiss
     public let container: AppContainer
 
-    @State private var selectedVariant: String = "gpu-int8-block32"
-    @State private var includeANEVision: Bool = false
     @State private var indexDensity: VisualIndexDensity = .balanced
     @State private var pluggedInOnly: Bool = true
     @State private var showDeleteConfirm: Bool = false
@@ -276,7 +274,7 @@ public struct SmartAIHubSheetView: View {
                         Text("AI Hub · On-Device Models")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(VidplayerTheme.onSurface)
-                        Text("100% offline visual search, 16-frame scene understanding, and neural voice dubbing")
+                        Text("100% offline visual search with EmbeddingGemma 2 (512-d) and neural voice dubbing")
                             .font(.caption)
                             .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                     }
@@ -294,23 +292,17 @@ public struct SmartAIHubSheetView: View {
                     // Model Card
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("Visual Search Model (Mistral Clipstral · CoreAI)")
-                                .font(.headline)
-                                .foregroundStyle(VidplayerTheme.onSurface)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("EmbeddingGemma 2 · Text-Vision 440M")
+                                    .font(.headline)
+                                    .foregroundStyle(VidplayerTheme.onSurface)
+                                Text("Unified 512-d multimodal search via LiteRT-LM (~388 MB · matches Android)")
+                                    .font(.caption)
+                                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
+                            }
                             Spacer()
-                            statusBadge(model.status)
+                            statusBadge(model.status, backend: model.backendLabel)
                         }
-
-                        Picker("Quantization Variant", selection: $selectedVariant) {
-                            Text("GPU Int8 Block32 · 1.54 GB (Recommended)").tag("gpu-int8-block32")
-                            Text("GPU FP16 · 2.48 GB (Full Precision)").tag("gpu-fp16")
-                        }
-                        .pickerStyle(.radioGroup)
-                        .disabled(model.status == .downloading)
-
-                        Toggle("Also install Apple Neural Engine vision offload (`ane-fp16`, +818 MB)", isOn: $includeANEVision)
-                            .font(.callout)
-                            .disabled(model.status == .downloading)
 
                         if model.status == .downloading {
                             VStack(alignment: .leading, spacing: 6) {
@@ -341,12 +333,9 @@ public struct SmartAIHubSheetView: View {
                                 }
                                 .buttonStyle(.bordered)
                             } else if model.status == .ready {
-                                Button {
-                                    coord.downloadModelAndIndex(variantID: selectedVariant, includeANEVision: includeANEVision)
-                                } label: {
-                                    Label("Verify / Update Variant", systemImage: "arrow.down.circle")
-                                }
-                                .buttonStyle(.bordered)
+                                Text("Installed (\(VideoFormatting.bytes(model.downloadedBytes)))")
+                                    .font(.caption)
+                                    .foregroundStyle(VidplayerTheme.onSurfaceVariant)
 
                                 Spacer()
 
@@ -356,9 +345,9 @@ public struct SmartAIHubSheetView: View {
                                 .buttonStyle(.bordered)
                             } else {
                                 Button {
-                                    coord.downloadModelAndIndex(variantID: selectedVariant, includeANEVision: includeANEVision)
+                                    coord.downloadModelAndIndex()
                                 } label: {
-                                    Label("Download Clipstral & Index Library", systemImage: "arrow.down.circle.fill")
+                                    Label("Download EmbeddingGemma 2 (~388 MB)", systemImage: "arrow.down.circle.fill")
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(VidplayerTheme.aiPeriwinkle)
@@ -461,14 +450,12 @@ public struct SmartAIHubSheetView: View {
         .background(VidplayerTheme.canvas)
         .task {
             let prefs = await container.preferences.loadPreferences()
-            selectedVariant = prefs.clipstralVariantID
-            includeANEVision = prefs.preferNeuralEngineVision
             indexDensity = prefs.indexDensity
             pluggedInOnly = prefs.indexStage2PluggedInOnly
             await coord.refreshState()
         }
         .confirmationDialog(
-            "Delete Mistral Clipstral weights and clear the vector index?",
+            "Delete EmbeddingGemma 2 weights and clear the vector index?",
             isPresented: $showDeleteConfirm,
             titleVisibility: .visible
         ) {
@@ -577,11 +564,11 @@ public struct SmartAIHubSheetView: View {
     }
 
     @ViewBuilder
-    private func statusBadge(_ status: ClipstralModelStatus) -> some View {
+    private func statusBadge(_ status: VisualModelStatus, backend: String) -> some View {
         let (label, color): (String, Color) = switch status {
         case .notDownloaded: ("Not Downloaded", VidplayerTheme.onSurfaceVariant)
         case .downloading: ("Downloading…", VidplayerTheme.aiPeriwinkle)
-        case .ready: ("Ready · CoreAI", Color.green)
+        case .ready: ("Ready · \(backend)", Color.green)
         case .failed: ("Failed", Color.red)
         }
         Text(label)

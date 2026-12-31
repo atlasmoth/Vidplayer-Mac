@@ -74,13 +74,14 @@ struct VidplayerFuzzTests {
         let store = VectorIndexActor(directory: tempDir)
 
         // Adversarial vectors
-        let nanVec = [Float](repeating: .nan, count: 1024)
-        let infVec = [Float](repeating: .infinity, count: 1024)
-        let zeroVec = [Float](repeating: 0, count: 1024)
+        let dim = VectorIndexActor.dimension
+        let nanVec = [Float](repeating: .nan, count: dim)
+        let infVec = [Float](repeating: .infinity, count: dim)
+        let zeroVec = [Float](repeating: 0, count: dim)
         let shortVec = [Float](repeating: 0.5, count: 128)
-        var validA = [Float](repeating: 0, count: 1024)
+        var validA = [Float](repeating: 0, count: dim)
         validA[0] = 1.0
-        var validB = [Float](repeating: 0, count: 1024)
+        var validB = [Float](repeating: 0, count: dim)
         validB[1] = 1.0
 
         await store.upsert(
@@ -101,8 +102,8 @@ struct VidplayerFuzzTests {
         await withTaskGroup(of: Void.self) { group in
             for i in 0 ..< 25 {
                 group.addTask {
-                    var vec = [Float](repeating: 0, count: 1024)
-                    vec[i % 1024] = 1.0
+                    var vec = [Float](repeating: 0, count: VectorIndexActor.dimension)
+                    vec[i % VectorIndexActor.dimension] = 1.0
                     await store.upsert(
                         videoId: "v_\(i)",
                         sourceId: i % 2 == 0 ? "s1" : "s2",
@@ -317,20 +318,33 @@ struct VidplayerFuzzTests {
         #expect(resolvedSize.width == 120 && resolvedSize.height == 68)
     }
 
-    @Test("ClipstralEngine expands .aimodel bundles into their inner files")
-    func clipstralRemoteFilePaths() {
-        let base = ClipstralEngine.remoteFilePaths(variantID: "gpu-int8-block32", includeANEVision: false)
-        #expect(base.count == 11)
-        #expect(base.contains("manifest.json"))
-        #expect(base.contains("tokenizer.json"))
-        #expect(base.contains("gpu-int8-block32/text.aimodel/main.mlirb"))
-        #expect(base.contains("gpu-int8-block32/vision.aimodel/main.hash"))
-        #expect(base.contains("gpu-int8-block32/temporal.aimodel/metadata.json"))
-        #expect(!base.contains("gpu-int8-block32/text.aimodel"))
+    @Test("EmbeddingGemmaEngine formats Android-parity prompts and encodes aspect-preserving 320px JPEGs")
+    func embeddingGemmaPromptsAndJPEG() throws {
+        #expect(EmbeddingGemmaEngine.embeddingDimension == 512)
+        #expect(VectorIndexActor.dimension == 512)
+        #expect(EmbeddingGemmaEngine.queryPrompt(for: "  sunset beach  ") == "task: search result | query: sunset beach")
+        #expect(EmbeddingGemmaEngine.queryPrompt(for: "   ") == nil)
+        #expect(EmbeddingGemmaEngine.metadataPrompt(title: "Trip", folderPath: "Hawaii") == "title: Trip | text: Trip (Hawaii)")
+        #expect(EmbeddingGemmaEngine.metadataPrompt(title: "Trip", folderPath: "") == "title: Trip | text: Trip")
+        #expect(EmbeddingGemmaEngine.documentPrompt(title: "Clip", text: "Hello world") == "title: Clip | text: Hello world")
 
-        let withANE = ClipstralEngine.remoteFilePaths(variantID: "gpu-fp16", includeANEVision: true)
-        #expect(withANE.count == 14)
-        #expect(withANE.contains("ane-fp16/vision.aimodel/main.mlirb"))
+        // Verify 640x360 landscape image scales cleanly to <= 320px JPEG
+        let w = 640, h = 360
+        var buf = [UInt8](repeating: 128, count: w * h * 4)
+        let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let img = ctx.makeImage()!
+        let jpeg = try #require(EmbeddingGemmaEngine.encodeJPEG(img, maxDimension: 320, quality: 0.82))
+        #expect(jpeg.count > 100)
+        // JPEG magic bytes FF D8 FF
+        #expect(jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[2] == 0xFF)
     }
 
     @Test("VectorIndexActor O(1) swap-remove Stage 1 -> Stage 2 upgrades and disk reload preserve exact vectors")
@@ -394,8 +408,8 @@ struct VidplayerFuzzTests {
         #expect(!hitPruned.contains(where: { $0.videoId == "v28" }))
     }
 
-    @Test("VectorIndexActor modality separation prevents Clipstral title cosine from hijacking visual timestamps")
-    func clipstralModalitySeparation() async throws {
+    @Test("VectorIndexActor fuses EmbeddingGemma 2 visual and title scores matching Android calibration")
+    func embeddingGemmaUnifiedScoring() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("vidplayer_modality_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -412,44 +426,44 @@ struct VidplayerFuzzTests {
             return v
         }
 
-        // Video A: real visual scene match at 12s (cos=0.25) AND a mediocre title (cos=0.52)
+        // Video A: strong visual scene match at 12s (cos=0.38) + aligned title (cos=0.52) -> boosted, keeps 12s timestamp
         await store.upsert(
             videoId: "visual_win",
             sourceId: "s1",
             passLevel: VectorIndexActor.passDeep,
             entries: [
                 (-1, .titleMetadata, vecWithCosine(0.52)),
-                (12_000, .deepSceneFrame, vecWithCosine(0.25)),
+                (12_000, .deepSceneFrame, vecWithCosine(0.38)),
             ]
         )
 
-        // Video B: weak noise title (cos=0.50), zero visual match (cos=0.05) — must NOT show up!
+        // Video B: weak visual (0.10) + low title (0.20) -> below 0.24 threshold, excluded
         await store.upsert(
-            videoId: "title_noise",
+            videoId: "noise_video",
             sourceId: "s1",
             passLevel: VectorIndexActor.passDeep,
             entries: [
-                (-1, .titleMetadata, vecWithCosine(0.50)),
-                (3_000, .deepSceneFrame, vecWithCosine(0.05)),
+                (-1, .titleMetadata, vecWithCosine(0.20)),
+                (3_000, .deepSceneFrame, vecWithCosine(0.10)),
             ]
         )
 
-        // Video C: subtle Clipstral scene match at 25s (cos=0.17) — must be returned (not cut off by 0.22!)
+        // Video C: clean EmbeddingGemma 2 visual match at 25s (cos=0.28) -> returned above 0.24
         await store.upsert(
             videoId: "subtle_scene",
             sourceId: "s1",
             passLevel: VectorIndexActor.passDeep,
             entries: [
-                (25_000, .deepSceneFrame, vecWithCosine(0.17)),
+                (25_000, .deepSceneFrame, vecWithCosine(0.28)),
             ]
         )
 
-        let hits = await store.search(queryVector: query, activeSourceId: nil, lockedSourceIds: [], queryIsText: true, minScore: 0.15)
+        let hits = await store.search(queryVector: query, activeSourceId: nil, lockedSourceIds: [], queryIsText: true, minScore: 0.24)
         #expect(hits.first?.videoId == "visual_win")
         #expect(hits.first?.matchedTimestampMs == 12_000)
         #expect(hits.first?.kind == .deepSceneFrame)
         #expect(hits.contains(where: { $0.videoId == "subtle_scene" && $0.matchedTimestampMs == 25_000 }))
-        #expect(!hits.contains(where: { $0.videoId == "title_noise" }))
+        #expect(!hits.contains(where: { $0.videoId == "noise_video" }))
     }
 
     @Test("VidplayerLinkHostServer + VidplayerLinkClient pair, reject bad PIN, stream byte ranges, and relay remote commands")
@@ -722,26 +736,5 @@ struct VidplayerFuzzTests {
         // Aspect bucket groups matching 16:9 ratios and separates portrait 9:16
         #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) == VisualIndexCoordinator.aspectBucket(width: 1920, height: 1080))
         #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) != VisualIndexCoordinator.aspectBucket(width: 252, height: 448))
-    }
-
-    @Test("ANE keepRatio exact-bucket routing matches 16:9, 9:16, and 1:1 with zero cropping and routes 4:3/21:9 to GPU")
-    func aneKeepRatioBucketRouting() {
-        let aneBuckets: Set<Int> = [
-            VisualIndexCoordinator.packBucketKey(height: 224, width: 224),
-            VisualIndexCoordinator.packBucketKey(height: 336, width: 336),
-            VisualIndexCoordinator.packBucketKey(height: 448, width: 448),
-            VisualIndexCoordinator.packBucketKey(height: 252, width: 448),
-            VisualIndexCoordinator.packBucketKey(height: 448, width: 252),
-        ]
-
-        // 16:9 landscape, 9:16 portrait, and 1:1 square hit exact ANE buckets
-        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1920, height: 1080, supportedBuckets: aneBuckets))
-        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1080, height: 1920, supportedBuckets: aneBuckets))
-        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1080, height: 1080, supportedBuckets: aneBuckets))
-
-        // 4:3 (336x448) and 21:9 ultrawide (196x448) are NOT in ane-fp16 buckets -> route to GPU
-        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1440, height: 1080, supportedBuckets: aneBuckets))
-        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 2560, height: 1080, supportedBuckets: aneBuckets))
-        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 0, height: 1080, supportedBuckets: aneBuckets))
     }
 }
