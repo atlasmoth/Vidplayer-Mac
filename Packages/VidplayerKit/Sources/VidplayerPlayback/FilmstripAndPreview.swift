@@ -10,6 +10,7 @@ import VidplayerModels
 public final class HoverPreviewController {
     public let player = AVPlayer()
     public private(set) var activeVideoId: String?
+    public private(set) var activeStartPositionMs: Int64?
 
     private var loopObserver: NSObjectProtocol?
 
@@ -19,23 +20,45 @@ public final class HoverPreviewController {
         player.actionAtItemEnd = .none
     }
 
-    public func startPreview(video: VideoItem) {
-        guard activeVideoId != video.id, let url = video.url else { return }
+    public func startPreview(video: VideoItem, startPositionMs: Int64? = nil) {
+        let clampedStartMs: Int64? = if let ms = startPositionMs, ms > 0 { ms } else { nil }
+        guard activeVideoId != video.id || activeStartPositionMs != clampedStartMs, let url = video.url else { return }
         stopPreview()
         activeVideoId = video.id
+        activeStartPositionMs = clampedStartMs
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
+        let loopTarget: CMTime = if let ms = clampedStartMs {
+            CMTime(seconds: Double(ms) / 1_000.0, preferredTimescale: 600)
+        } else {
+            .zero
+        }
         loopObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: item,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.player.seek(to: .zero)
+                self?.player.seek(
+                    to: loopTarget,
+                    toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600)
+                )
                 self?.player.play()
             }
         }
-        player.play()
+        if let ms = clampedStartMs {
+            let startTime = CMTime(seconds: Double(ms) / 1_000.0, preferredTimescale: 600)
+            let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
+            player.seek(to: startTime, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.activeVideoId == video.id else { return }
+                    self.player.play()
+                }
+            }
+        } else {
+            player.play()
+        }
     }
 
     public func scrubPreview(fraction: Double) {
@@ -52,6 +75,7 @@ public final class HoverPreviewController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         activeVideoId = nil
+        activeStartPositionMs = nil
     }
 }
 

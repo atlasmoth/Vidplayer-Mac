@@ -1465,6 +1465,9 @@ private struct CardHoverPreviewOverlay: View {
     let videoId: String
     let hoverPreview: HoverPreviewController
 
+    @State private var initialHoverX: CGFloat?
+    @State private var scrubUnlocked = false
+
     var body: some View {
         if hoverPreview.activeVideoId == videoId {
             GeometryReader { geo in
@@ -1472,9 +1475,29 @@ private struct CardHoverPreviewOverlay: View {
                     .allowsHitTesting(false)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
-                        if case let .active(loc) = phase, geo.size.width > 10 {
-                            hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
+                        switch phase {
+                        case let .active(loc):
+                            guard geo.size.width > 10 else { return }
+                            if !scrubUnlocked {
+                                if let anchor = initialHoverX {
+                                    if abs(loc.x - anchor) >= 14 {
+                                        scrubUnlocked = true
+                                        hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
+                                    }
+                                } else {
+                                    initialHoverX = loc.x
+                                }
+                            } else {
+                                hoverPreview.scrubPreview(fraction: Double(loc.x / geo.size.width))
+                            }
+                        case .ended:
+                            initialHoverX = nil
+                            scrubUnlocked = false
                         }
+                    }
+                    .onDisappear {
+                        initialHoverX = nil
+                        scrubUnlocked = false
                     }
             }
         }
@@ -1624,10 +1647,15 @@ private struct VideoGridCard<MenuContent: View>: View {
             isHovered = hovering
             hoverTask?.cancel()
             if hovering && !video.prefersMpvBackend {
+                let startMs: Int64? = if let hit, hit.hasTimestamp, hit.matchedTimestampMs > 0 {
+                    hit.matchedTimestampMs
+                } else {
+                    nil
+                }
                 hoverTask = Task {
                     try? await Task.sleep(for: .milliseconds(550))
                     if !Task.isCancelled {
-                        hoverPreview.startPreview(video: video)
+                        hoverPreview.startPreview(video: video, startPositionMs: startMs)
                     }
                 }
             } else if hoverPreview.activeVideoId == video.id {
