@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 @preconcurrency import MediaPlayer
 import SwiftData
@@ -554,5 +555,121 @@ struct VidplayerFuzzTests {
         #expect(httpResp?.statusCode == 206)
         #expect(rangeData.count == 100)
         #expect(rangeData == sampleBytes.subdata(in: 100..<200))
+    }
+
+    @Test("VectorIndexActor shares embeddings across sources by contentKey with strict Locked Vault isolation and ref-counted pruning")
+    func contentFingerprintVectorSharing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vidplayer_shared_vec_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = VectorIndexActor(directory: dir)
+        var sceneVec = [Float](repeating: 0, count: VectorIndexActor.dimension)
+        sceneVec[42] = 1.0
+
+        let sharedKey = "fp_123456_abcdef0123456789"
+        await store.upsert(
+            contentKey: sharedKey,
+            videoId: "srcA_vid1",
+            sourceId: "srcA",
+            passLevel: VectorIndexActor.passDeep,
+            entries: [(12_500, .deepSceneFrame, sceneVec)]
+        )
+        // Second source imports the exact same file -> bind without duplicating vectors
+        await store.bindVideos([
+            VideoVectorBinding(videoId: "srcB_vid1", sourceId: "srcB", contentKey: sharedKey),
+        ], flushImmediately: true)
+
+        let stats = await store.stats()
+        #expect(stats.indexedVideos == 2)
+        #expect(stats.totalEmbeddings == 1)
+        #expect(await store.uniqueIndexedContentCount() == 1)
+
+        // Reload from disk and verify bindings + shared vectors survive intact
+        let reloaded = VectorIndexActor(directory: dir)
+        let allHits = await reloaded.search(queryVector: sceneVec, activeSourceId: nil, lockedSourceIds: [], queryIsText: true, minScore: 0.15)
+        #expect(Set(allHits.map(\.videoId)) == Set(["srcA_vid1", "srcB_vid1"]))
+        #expect(allHits.allSatisfy { $0.matchedTimestampMs == 12_500 })
+
+        // Locking srcB hides srcB while srcA still resolves
+        let unlockedHits = await reloaded.search(queryVector: sceneVec, activeSourceId: nil, lockedSourceIds: ["srcB"], queryIsText: true, minScore: 0.15)
+        #expect(unlockedHits.map(\.videoId) == ["srcA_vid1"])
+
+        // Locking both hides everything
+        let lockedHits = await reloaded.search(queryVector: sceneVec, activeSourceId: nil, lockedSourceIds: ["srcA", "srcB"], queryIsText: true, minScore: 0.15)
+        #expect(lockedHits.isEmpty)
+
+        // Moving/deleting srcA preserves vectors for srcB
+        await reloaded.pruneDeleted(validVideoIds: Set(["srcB_vid1"]))
+        let afterPartialDelete = await reloaded.stats()
+        #expect(afterPartialDelete.indexedVideos == 1)
+        #expect(afterPartialDelete.totalEmbeddings == 1)
+
+        // Deleting last remaining reference prunes the orphaned contentKey vectors
+        await reloaded.pruneDeleted(validVideoIds: Set())
+        let afterFullDelete = await reloaded.stats()
+        #expect(afterFullDelete.indexedVideos == 0)
+        #expect(afterFullDelete.totalEmbeddings == 0)
+    }
+
+    @Test("Scene-aware frame analyzer rejects dark/flat frames, prefers sharp frames, and detects scene cuts")
+    func sceneAwareFrameAnalyzer() throws {
+        func makeSolidImage(r: UInt8, g: UInt8, b: UInt8) -> CGImage {
+            let w = 64, h = 36
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            for i in 0 ..< (w * h) {
+                buf[i * 4] = r
+                buf[i * 4 + 1] = g
+                buf[i * 4 + 2] = b
+                buf[i * 4 + 3] = 255
+            }
+            let ctx = CGContext(
+                data: &buf,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        func makeCheckerImage(bright: UInt8, dark: UInt8, tintBlue: Bool) -> CGImage {
+            let w = 64, h = 36
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0 ..< h {
+                for x in 0 ..< w {
+                    let isLight = ((x / 4) + (y / 4)) % 2 == 0
+                    let v = isLight ? bright : dark
+                    let i = (y * w + x) * 4
+                    buf[i] = tintBlue ? dark : v
+                    buf[i + 1] = v
+                    buf[i + 2] = tintBlue ? v : dark
+                    buf[i + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &buf,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let blackProbe = try #require(VisualIndexCoordinator.analyzeFrame(makeSolidImage(r: 4, g: 4, b: 4)))
+        #expect(blackProbe.isDarkOrFlat)
+
+        let smoothProbe = try #require(VisualIndexCoordinator.analyzeFrame(makeCheckerImage(bright: 145, dark: 120, tintBlue: false)))
+        let sharpProbe = try #require(VisualIndexCoordinator.analyzeFrame(makeCheckerImage(bright: 245, dark: 20, tintBlue: false)))
+        #expect(!sharpProbe.isDarkOrFlat)
+        #expect(sharpProbe.sharpness > smoothProbe.sharpness * 3.0)
+
+        let blueSceneProbe = try #require(VisualIndexCoordinator.analyzeFrame(makeCheckerImage(bright: 245, dark: 20, tintBlue: true)))
+        let histDist = VisualIndexCoordinator.histogramL1Distance(sharpProbe.rgbHist, blueSceneProbe.rgbHist)
+        #expect(histDist >= 0.28)
     }
 }

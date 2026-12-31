@@ -3,12 +3,43 @@ import Foundation
 import VidplayerModels
 
 public struct VectorRecord: Codable, Sendable {
-    public let videoId: String
-    public let sourceId: String
+    /// Shared content fingerprint (e.g. `fp_<size>_<partialSha256>`) or fallback `videoId`.
+    public let contentKey: String
     public let timestampMs: Int64
     public let passLevel: UInt8
     public let kind: VectorKind
     public let offset: Int
+
+    public init(
+        contentKey: String,
+        timestampMs: Int64,
+        passLevel: UInt8,
+        kind: VectorKind,
+        offset: Int
+    ) {
+        self.contentKey = contentKey
+        self.timestampMs = timestampMs
+        self.passLevel = passLevel
+        self.kind = kind
+        self.offset = offset
+    }
+}
+
+public struct VideoVectorBinding: Codable, Hashable, Sendable {
+    public let videoId: String
+    public let sourceId: String
+    public let contentKey: String
+
+    public init(videoId: String, sourceId: String, contentKey: String) {
+        self.videoId = videoId
+        self.sourceId = sourceId
+        self.contentKey = contentKey
+    }
+}
+
+private struct VectorIndexSchemaHeader: Codable, Sendable {
+    let schemaVersion: Int
+    let dimension: Int
 }
 
 public struct VectorIndexStats: Hashable, Sendable {
@@ -23,14 +54,22 @@ public struct VectorIndexStats: Hashable, Sendable {
 
 public actor VectorIndexActor {
     public static let dimension = 1024
+    /// Version 2: content-fingerprint shared vectors + uniform 448px `.keepRatio` scene-aware Clipstral sampling.
+    public static let currentSchemaVersion = 2
     public static let passFast: UInt8 = 1
     public static let passDeep: UInt8 = 2
 
+    private let schemaURL: URL
     private let metaURL: URL
+    private let bindingsURL: URL
     private let matrixURL: URL
+
     private var records: [VectorRecord] = []
     private var matrix: [Float] = []
-    private var offsetsByVideoId: [String: [Int]] = [:]
+    private var offsetsByContentKey: [String: [Int]] = [:]
+    private var bindingsByVideoId: [String: VideoVectorBinding] = [:]
+    private var videoIdsByContentKey: [String: Set<String>] = [:]
+
     private var isDirty = false
     private var pendingWritesSinceFlush = 0
     private static let autoFlushBatchCount = 16
@@ -47,10 +86,18 @@ public actor VectorIndexActor {
                 .appendingPathComponent("clipstral_index", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.schemaURL = dir.appendingPathComponent("schema.json")
         self.metaURL = dir.appendingPathComponent("records.json")
+        self.bindingsURL = dir.appendingPathComponent("bindings.json")
         self.matrixURL = dir.appendingPathComponent("vectors.f32")
 
-        if let metaData = try? Data(contentsOf: metaURL),
+        // Only load disk state matching currentSchemaVersion; legacy v1 (336px / .centerCrop ANE)
+        // indexes are cleanly discarded so macOS performs a one-time high-accuracy re-index.
+        if let schemaData = try? Data(contentsOf: schemaURL),
+           let header = try? JSONDecoder().decode(VectorIndexSchemaHeader.self, from: schemaData),
+           header.schemaVersion == Self.currentSchemaVersion,
+           header.dimension == Self.dimension,
+           let metaData = try? Data(contentsOf: metaURL),
            let decoded = try? JSONDecoder().decode([VectorRecord].self, from: metaData),
            decoded.enumerated().allSatisfy({ $0.element.offset == $0.offset }),
            let vecData = try? Data(contentsOf: matrixURL),
@@ -64,19 +111,56 @@ public actor VectorIndexActor {
                 self.matrix = loadedFloats
                 var index: [String: [Int]] = [:]
                 for rec in decoded {
-                    index[rec.videoId, default: []].append(rec.offset)
+                    index[rec.contentKey, default: []].append(rec.offset)
                 }
-                self.offsetsByVideoId = index
+                self.offsetsByContentKey = index
+
+                if let bindData = try? Data(contentsOf: bindingsURL),
+                   let loadedBindings = try? JSONDecoder().decode([VideoVectorBinding].self, from: bindData)
+                {
+                    var byVid: [String: VideoVectorBinding] = [:]
+                    var byKey: [String: Set<String>] = [:]
+                    byVid.reserveCapacity(loadedBindings.count)
+                    for b in loadedBindings {
+                        byVid[b.videoId] = b
+                        byKey[b.contentKey, default: []].insert(b.videoId)
+                    }
+                    self.bindingsByVideoId = byVid
+                    self.videoIdsByContentKey = byKey
+                }
             }
+        } else {
+            // Remove stale v1 files cleanly if present so disk space is reclaimed immediately.
+            try? FileManager.default.removeItem(at: metaURL)
+            try? FileManager.default.removeItem(at: bindingsURL)
+            try? FileManager.default.removeItem(at: matrixURL)
         }
     }
 
     public func stats() -> VectorIndexStats {
-        VectorIndexStats(indexedVideos: offsetsByVideoId.count, totalEmbeddings: records.count)
+        var indexedCount = 0
+        for (_, binding) in bindingsByVideoId {
+            if let offs = offsetsByContentKey[binding.contentKey], !offs.isEmpty {
+                indexedCount += 1
+            }
+        }
+        return VectorIndexStats(indexedVideos: indexedCount, totalEmbeddings: records.count)
+    }
+
+    public func uniqueIndexedContentCount() -> Int {
+        offsetsByContentKey.count
+    }
+
+    public func contentKey(for videoId: String) -> String {
+        bindingsByVideoId[videoId]?.contentKey ?? videoId
     }
 
     public func titleVector(for videoId: String) -> [Float]? {
-        guard let offsets = offsetsByVideoId[videoId] else { return nil }
+        titleVector(forContentKey: contentKey(for: videoId))
+    }
+
+    public func titleVector(forContentKey contentKey: String) -> [Float]? {
+        guard let offsets = offsetsByContentKey[contentKey] else { return nil }
         for off in offsets where off < records.count && records[off].kind == .titleMetadata {
             let start = off * Self.dimension
             let end = start + Self.dimension
@@ -87,16 +171,76 @@ public actor VectorIndexActor {
         return nil
     }
 
-    public func passLevelByVideoId() -> [String: UInt8] {
+    public func passLevelByContentKey() -> [String: UInt8] {
         var out: [String: UInt8] = [:]
-        out.reserveCapacity(offsetsByVideoId.count)
+        out.reserveCapacity(offsetsByContentKey.count)
         for rec in records {
-            out[rec.videoId] = max(out[rec.videoId] ?? 0, rec.passLevel)
+            out[rec.contentKey] = max(out[rec.contentKey] ?? 0, rec.passLevel)
         }
         return out
     }
 
+    public func passLevelByVideoId() -> [String: UInt8] {
+        let byKey = passLevelByContentKey()
+        var out: [String: UInt8] = [:]
+        out.reserveCapacity(bindingsByVideoId.count)
+        for (videoId, binding) in bindingsByVideoId {
+            if let level = byKey[binding.contentKey] {
+                out[videoId] = level
+            }
+        }
+        return out
+    }
+
+    /// Associates a `videoId` (within `sourceId`) with a shared `contentKey`.
+    /// When the same file appears in multiple sources or is moved between folders,
+    /// binding reuses existing vectors with zero decoding and zero duplicate storage.
+    public func bindVideos(
+        _ newBindings: [VideoVectorBinding],
+        flushImmediately: Bool = false
+    ) {
+        guard !newBindings.isEmpty else { return }
+        var changed = false
+        for binding in newBindings {
+            if let old = bindingsByVideoId[binding.videoId] {
+                if old == binding { continue }
+                videoIdsByContentKey[old.contentKey]?.remove(binding.videoId)
+                if videoIdsByContentKey[old.contentKey]?.isEmpty == true {
+                    videoIdsByContentKey.removeValue(forKey: old.contentKey)
+                }
+            }
+            bindingsByVideoId[binding.videoId] = binding
+            videoIdsByContentKey[binding.contentKey, default: []].insert(binding.videoId)
+            changed = true
+        }
+        if changed {
+            markDirtyAndMaybeFlush(immediate: flushImmediately)
+        }
+    }
+
+    /// Backwards-compatible upsert keyed by `videoId` (treats `contentKey = videoId`).
     public func upsert(
+        videoId: String,
+        sourceId: String,
+        passLevel: UInt8,
+        entries: [(timestampMs: Int64, kind: VectorKind, vector: [Float])],
+        preserveSpokenQuotes: Bool = true,
+        flushImmediately: Bool = true
+    ) {
+        let key = bindingsByVideoId[videoId]?.contentKey ?? videoId
+        upsert(
+            contentKey: key,
+            videoId: videoId,
+            sourceId: sourceId,
+            passLevel: passLevel,
+            entries: entries,
+            preserveSpokenQuotes: preserveSpokenQuotes,
+            flushImmediately: flushImmediately
+        )
+    }
+
+    public func upsert(
+        contentKey: String,
         videoId: String,
         sourceId: String,
         passLevel: UInt8,
@@ -107,8 +251,10 @@ public actor VectorIndexActor {
         let validEntries = entries.filter { Self.isValidVector($0.vector) }
         guard !validEntries.isEmpty else { return }
 
-        // O(k) swap-remove of only this video's stale rows (no full-matrix O(N) copy!)
-        if let existingOffsets = offsetsByVideoId[videoId], !existingOffsets.isEmpty {
+        bindVideos([VideoVectorBinding(videoId: videoId, sourceId: sourceId, contentKey: contentKey)], flushImmediately: false)
+
+        // O(k) swap-remove of only this contentKey's stale rows
+        if let existingOffsets = offsetsByContentKey[contentKey], !existingOffsets.isEmpty {
             let toRemove = existingOffsets.filter { off in
                 off < records.count && !(preserveSpokenQuotes && records[off].kind == .spokenQuote)
             }
@@ -120,24 +266,23 @@ public actor VectorIndexActor {
         // O(k) contiguous append
         records.reserveCapacity(records.count + validEntries.count)
         matrix.reserveCapacity(matrix.count + validEntries.count * Self.dimension)
-        var vidOffsets = offsetsByVideoId[videoId] ?? []
-        vidOffsets.reserveCapacity(vidOffsets.count + validEntries.count)
+        var keyOffsets = offsetsByContentKey[contentKey] ?? []
+        keyOffsets.reserveCapacity(keyOffsets.count + validEntries.count)
         for item in validEntries {
             let newOffset = records.count
             matrix.append(contentsOf: Self.l2Normalize(item.vector))
             records.append(
                 VectorRecord(
-                    videoId: videoId,
-                    sourceId: sourceId,
+                    contentKey: contentKey,
                     timestampMs: item.timestampMs,
                     passLevel: passLevel,
                     kind: item.kind,
                     offset: newOffset
                 )
             )
-            vidOffsets.append(newOffset)
+            keyOffsets.append(newOffset)
         }
-        offsetsByVideoId[videoId] = vidOffsets
+        offsetsByContentKey[contentKey] = keyOffsets
         markDirtyAndMaybeFlush(immediate: flushImmediately)
     }
 
@@ -145,13 +290,12 @@ public actor VectorIndexActor {
         let sortedDesc = offsets.sorted(by: >)
         for idx in sortedDesc {
             guard idx >= 0 && idx < records.count else { continue }
-            let removedVideoId = records[idx].videoId
+            let removedKey = records[idx].contentKey
             let lastIdx = records.count - 1
             if idx != lastIdx {
                 let moved = records[lastIdx]
                 records[idx] = VectorRecord(
-                    videoId: moved.videoId,
-                    sourceId: moved.sourceId,
+                    contentKey: moved.contentKey,
                     timestampMs: moved.timestampMs,
                     passLevel: moved.passLevel,
                     kind: moved.kind,
@@ -162,21 +306,21 @@ public actor VectorIndexActor {
                 for d in 0 ..< Self.dimension {
                     matrix[dstStart + d] = matrix[srcStart + d]
                 }
-                if var movedOffsets = offsetsByVideoId[moved.videoId] {
+                if var movedOffsets = offsetsByContentKey[moved.contentKey] {
                     if let pos = movedOffsets.firstIndex(of: lastIdx) {
                         movedOffsets[pos] = idx
                     }
-                    offsetsByVideoId[moved.videoId] = movedOffsets
+                    offsetsByContentKey[moved.contentKey] = movedOffsets
                 }
             }
             records.removeLast()
             matrix.removeLast(Self.dimension)
-            if var remOffsets = offsetsByVideoId[removedVideoId] {
+            if var remOffsets = offsetsByContentKey[removedKey] {
                 remOffsets.removeAll { $0 == idx }
                 if remOffsets.isEmpty {
-                    offsetsByVideoId.removeValue(forKey: removedVideoId)
+                    offsetsByContentKey.removeValue(forKey: removedKey)
                 } else {
-                    offsetsByVideoId[removedVideoId] = remOffsets
+                    offsetsByContentKey[removedKey] = remOffsets
                 }
             }
         }
@@ -205,58 +349,86 @@ public actor VectorIndexActor {
         let valid = entries.filter { Self.isValidVector($0.vector) }
         guard !valid.isEmpty else { return }
 
-        if let existing = offsetsByVideoId[videoId] {
+        let key = bindingsByVideoId[videoId]?.contentKey ?? videoId
+        bindVideos([VideoVectorBinding(videoId: videoId, sourceId: sourceId, contentKey: key)], flushImmediately: false)
+
+        if let existing = offsetsByContentKey[key] {
             let staleQuotes = existing.filter { $0 < records.count && records[$0].kind == .spokenQuote }
             if !staleQuotes.isEmpty {
                 removeRowsSwapLast(offsets: staleQuotes)
             }
         }
 
-        let existingPass = offsetsByVideoId[videoId]?.first.flatMap { $0 < records.count ? records[$0].passLevel : nil } ?? Self.passFast
-        var vidOffsets = offsetsByVideoId[videoId] ?? []
+        let existingPass = offsetsByContentKey[key]?.first.flatMap { $0 < records.count ? records[$0].passLevel : nil } ?? Self.passFast
+        var keyOffsets = offsetsByContentKey[key] ?? []
         for item in valid {
             let newOffset = records.count
             matrix.append(contentsOf: Self.l2Normalize(item.vector))
             records.append(
                 VectorRecord(
-                    videoId: videoId,
-                    sourceId: sourceId,
+                    contentKey: key,
                     timestampMs: item.timestampMs,
                     passLevel: existingPass,
                     kind: .spokenQuote,
                     offset: newOffset
                 )
             )
-            vidOffsets.append(newOffset)
+            keyOffsets.append(newOffset)
         }
-        offsetsByVideoId[videoId] = vidOffsets
+        offsetsByContentKey[key] = keyOffsets
         isDirty = false
         pendingWritesSinceFlush = 0
         persist()
     }
 
+    /// Prunes bindings for deleted `videoId`s and only removes underlying vector rows
+    /// for a `contentKey` once zero active `videoId` bindings still reference it.
     public func pruneDeleted(validVideoIds: Set<String>) {
-        let staleVideoIds = offsetsByVideoId.keys.filter { !validVideoIds.contains($0) }
-        guard !staleVideoIds.isEmpty else { return }
-        var toRemove: [Int] = []
+        var changed = false
+        let staleVideoIds = bindingsByVideoId.keys.filter { !validVideoIds.contains($0) }
         for vid in staleVideoIds {
-            if let offs = offsetsByVideoId[vid] {
-                toRemove.append(contentsOf: offs)
+            if let removed = bindingsByVideoId.removeValue(forKey: vid) {
+                videoIdsByContentKey[removed.contentKey]?.remove(vid)
+                if videoIdsByContentKey[removed.contentKey]?.isEmpty == true {
+                    videoIdsByContentKey.removeValue(forKey: removed.contentKey)
+                }
+                changed = true
             }
         }
-        removeRowsSwapLast(offsets: toRemove)
-        isDirty = false
-        pendingWritesSinceFlush = 0
-        persist()
+
+        let orphanedKeys = offsetsByContentKey.keys.filter { key in
+            guard let vids = videoIdsByContentKey[key] else { return true }
+            return vids.isEmpty
+        }
+        if !orphanedKeys.isEmpty {
+            var toRemove: [Int] = []
+            for key in orphanedKeys {
+                if let offs = offsetsByContentKey[key] {
+                    toRemove.append(contentsOf: offs)
+                }
+            }
+            removeRowsSwapLast(offsets: toRemove)
+            changed = true
+        }
+
+        if changed {
+            isDirty = false
+            pendingWritesSinceFlush = 0
+            persist()
+        }
     }
 
     public func clear() {
         records = []
         matrix = []
-        offsetsByVideoId = [:]
+        offsetsByContentKey = [:]
+        bindingsByVideoId = [:]
+        videoIdsByContentKey = [:]
         isDirty = false
         pendingWritesSinceFlush = 0
+        try? FileManager.default.removeItem(at: schemaURL)
         try? FileManager.default.removeItem(at: metaURL)
+        try? FileManager.default.removeItem(at: bindingsURL)
         try? FileManager.default.removeItem(at: matrixURL)
     }
 
@@ -274,7 +446,7 @@ public actor VectorIndexActor {
         let rowCount = records.count
         var scores = [Float](repeating: 0, count: rowCount)
 
-        // Exact batched cosine similarity via Apple Accelerate BLAS (AMX-accelerated on Apple Silicon)
+        // Exact batched cosine similarity via Apple Accelerate BLAS over deduplicated matrix
         matrix.withUnsafeBufferPointer { matPtr in
             normalizedQuery.withUnsafeBufferPointer { qPtr in
                 scores.withUnsafeMutableBufferPointer { outPtr in
@@ -296,9 +468,30 @@ public actor VectorIndexActor {
             }
         }
 
-        // Separate visual, spoken-quote, and title modalities so Clipstral's text-to-text cosine
-        // band (0.45-0.85) never drowns out text-to-image scene matches (0.14-0.34) or erases timestamps.
-        struct VideoAcc {
+        // Pre-resolve allowed bindings per contentKey (strict Locked Vault & activeSource isolation)
+        let excludedContentKey = excludeVideoId.flatMap { bindingsByVideoId[$0]?.contentKey }
+        var allowedBindingsByKey: [String: [VideoVectorBinding]] = [:]
+        allowedBindingsByKey.reserveCapacity(videoIdsByContentKey.count)
+        for (key, vids) in videoIdsByContentKey {
+            if let excludedContentKey, key == excludedContentKey, excludeVideoId != nil {
+                // If searching similar to a video, skip identical copies of that same content
+                // so "Find Similar" returns genuinely different videos.
+                continue
+            }
+            var allowed: [VideoVectorBinding] = []
+            for vid in vids {
+                guard vid != excludeVideoId, let b = bindingsByVideoId[vid] else { continue }
+                if lockedSourceIds.contains(b.sourceId) { continue }
+                if let activeSourceId, b.sourceId != activeSourceId { continue }
+                allowed.append(b)
+            }
+            if !allowed.isEmpty {
+                allowedBindingsByKey[key] = allowed
+            }
+        }
+        guard !allowedBindingsByKey.isEmpty else { return [] }
+
+        struct ContentAcc {
             var bestVisualScore: Float = -.infinity
             var bestVisualTimestampMs: Int64 = 0
             var bestVisualKind: VectorKind = .deepSceneFrame
@@ -307,18 +500,16 @@ public actor VectorIndexActor {
             var bestTitleScore: Float = -.infinity
         }
 
-        var accByVideo: [String: VideoAcc] = [:]
-        accByVideo.reserveCapacity(min(rowCount, limit * 4))
+        var accByKey: [String: ContentAcc] = [:]
+        accByKey.reserveCapacity(min(allowedBindingsByKey.count, limit * 4))
 
         for i in 0 ..< rowCount {
             let score = scores[i]
             if !score.isFinite { continue }
             let rec = records[i]
-            if rec.videoId == excludeVideoId { continue }
-            if lockedSourceIds.contains(rec.sourceId) { continue }
-            if let activeSourceId, rec.sourceId != activeSourceId { continue }
+            guard allowedBindingsByKey[rec.contentKey] != nil else { continue }
 
-            var acc = accByVideo[rec.videoId] ?? VideoAcc()
+            var acc = accByKey[rec.contentKey] ?? ContentAcc()
             switch rec.kind {
             case .deepSceneFrame, .thumbnail, .temporalClip:
                 let better = score > acc.bestVisualScore + 0.005
@@ -338,81 +529,65 @@ public actor VectorIndexActor {
                     acc.bestTitleScore = score
                 }
             }
-            accByVideo[rec.videoId] = acc
+            accByKey[rec.contentKey] = acc
         }
 
         let spokenMinThreshold: Float = 0.56
         let titleOnlyMinThreshold: Float = 0.62
 
         var results: [VisualSearchHit] = []
-        results.reserveCapacity(accByVideo.count)
+        results.reserveCapacity(accByKey.count)
 
-        for (videoId, acc) in accByVideo {
+        for (contentKey, acc) in accByKey {
+            guard let targets = allowedBindingsByKey[contentKey] else { continue }
+
+            let resolved: (score: Float, timestampMs: Int64, kind: VectorKind)?
             if !queryIsText {
-                guard acc.bestVisualScore >= minScore else { continue }
-                results.append(
-                    VisualSearchHit(
-                        videoId: videoId,
-                        score: min(max(acc.bestVisualScore, 0), 1),
-                        matchedTimestampMs: acc.bestVisualTimestampMs,
-                        kind: acc.bestVisualKind
-                    )
-                )
-                continue
+                if acc.bestVisualScore >= minScore {
+                    resolved = (min(max(acc.bestVisualScore, 0), 1), acc.bestVisualTimestampMs, acc.bestVisualKind)
+                } else {
+                    resolved = nil
+                }
+            } else {
+                let hasVisual = acc.bestVisualScore >= minScore
+                let hasSpoken = acc.bestSpokenScore >= spokenMinThreshold
+                let hasStrongTitle = acc.bestTitleScore >= titleOnlyMinThreshold
+
+                if !hasVisual && !hasSpoken && !hasStrongTitle {
+                    resolved = nil
+                } else {
+                    let calibratedSpoken: Float = hasSpoken
+                        ? 0.20 + min(max((acc.bestSpokenScore - spokenMinThreshold) / 0.34, 0), 1) * 0.18
+                        : -.infinity
+
+                    let titleBoost: Float = acc.bestTitleScore > 0.48
+                        ? min(max((acc.bestTitleScore - 0.48) / 0.37, 0), 1) * 0.035
+                        : 0
+
+                    if hasVisual {
+                        let visualFinal = acc.bestVisualScore + titleBoost
+                        if calibratedSpoken > visualFinal + 0.03 {
+                            resolved = (min(max(calibratedSpoken, 0), 1), acc.bestSpokenTimestampMs, .spokenQuote)
+                        } else {
+                            resolved = (min(max(visualFinal, 0), 1), acc.bestVisualTimestampMs, acc.bestVisualKind)
+                        }
+                    } else if hasSpoken {
+                        resolved = (min(max(calibratedSpoken, 0), 1), acc.bestSpokenTimestampMs, .spokenQuote)
+                    } else {
+                        let calibratedTitle = 0.14 + min(max((acc.bestTitleScore - titleOnlyMinThreshold) / 0.33, 0), 1) * 0.08
+                        resolved = (min(max(calibratedTitle, 0), 1), -1, .titleMetadata)
+                    }
+                }
             }
 
-            let hasVisual = acc.bestVisualScore >= minScore
-            let hasSpoken = acc.bestSpokenScore >= spokenMinThreshold
-            let hasStrongTitle = acc.bestTitleScore >= titleOnlyMinThreshold
-
-            guard hasVisual || hasSpoken || hasStrongTitle else { continue }
-
-            let calibratedSpoken: Float = hasSpoken
-                ? 0.20 + min(max((acc.bestSpokenScore - spokenMinThreshold) / 0.34, 0), 1) * 0.18
-                : -.infinity
-
-            let titleBoost: Float = acc.bestTitleScore > 0.48
-                ? min(max((acc.bestTitleScore - 0.48) / 0.37, 0), 1) * 0.035
-                : 0
-
-            if hasVisual {
-                let visualFinal = acc.bestVisualScore + titleBoost
-                if calibratedSpoken > visualFinal + 0.03 {
-                    results.append(
-                        VisualSearchHit(
-                            videoId: videoId,
-                            score: min(max(calibratedSpoken, 0), 1),
-                            matchedTimestampMs: acc.bestSpokenTimestampMs,
-                            kind: .spokenQuote
-                        )
-                    )
-                } else {
-                    results.append(
-                        VisualSearchHit(
-                            videoId: videoId,
-                            score: min(max(visualFinal, 0), 1),
-                            matchedTimestampMs: acc.bestVisualTimestampMs,
-                            kind: acc.bestVisualKind
-                        )
-                    )
-                }
-            } else if hasSpoken {
+            guard let resolved else { continue }
+            for binding in targets {
                 results.append(
                     VisualSearchHit(
-                        videoId: videoId,
-                        score: min(max(calibratedSpoken, 0), 1),
-                        matchedTimestampMs: acc.bestSpokenTimestampMs,
-                        kind: .spokenQuote
-                    )
-                )
-            } else if hasStrongTitle {
-                let calibratedTitle = 0.14 + min(max((acc.bestTitleScore - titleOnlyMinThreshold) / 0.33, 0), 1) * 0.08
-                results.append(
-                    VisualSearchHit(
-                        videoId: videoId,
-                        score: min(max(calibratedTitle, 0), 1),
-                        matchedTimestampMs: -1,
-                        kind: .titleMetadata
+                        videoId: binding.videoId,
+                        score: resolved.score,
+                        matchedTimestampMs: resolved.timestampMs,
+                        kind: resolved.kind
                     )
                 )
             }
@@ -432,11 +607,12 @@ public actor VectorIndexActor {
     ) -> [VisualSearchHit] {
         guard !records.isEmpty, Self.isValidVector(queryVector) else { return [] }
         let normalizedQuery = Self.l2Normalize(queryVector)
-        let candidateOffsets = offsetsByVideoId[videoId] ?? []
+        let key = contentKey(for: videoId)
+        let candidateOffsets = offsetsByContentKey[key] ?? []
         let matchingRecords = candidateOffsets.compactMap { off -> VectorRecord? in
             guard off < records.count else { return nil }
             let rec = records[off]
-            guard (rec.kind == .deepSceneFrame || rec.kind == .spokenQuote) && rec.timestampMs >= 0 else { return nil }
+            guard (rec.kind == .deepSceneFrame || rec.kind == .temporalClip || rec.kind == .spokenQuote) && rec.timestampMs >= 0 else { return nil }
             return rec
         }
         guard !matchingRecords.isEmpty else { return [] }
@@ -457,7 +633,7 @@ public actor VectorIndexActor {
                     let calibrated = 0.20 + min(max((dot - spokenMin) / 0.35, 0), 1) * 0.18
                     hits.append(
                         VisualSearchHit(
-                            videoId: rec.videoId,
+                            videoId: videoId,
                             score: calibrated,
                             matchedTimestampMs: rec.timestampMs,
                             kind: rec.kind
@@ -467,7 +643,7 @@ public actor VectorIndexActor {
             } else if dot >= minScore {
                 hits.append(
                     VisualSearchHit(
-                        videoId: rec.videoId,
+                        videoId: videoId,
                         score: dot,
                         matchedTimestampMs: rec.timestampMs,
                         kind: rec.kind
@@ -479,18 +655,33 @@ public actor VectorIndexActor {
     }
 
     public func representativeVector(for videoId: String) -> [Float]? {
-        let preferred = records.first { $0.videoId == videoId && $0.kind == .temporalClip }
-            ?? records.first { $0.videoId == videoId && $0.kind == .thumbnail }
-            ?? records.first { $0.videoId == videoId && $0.kind == .deepSceneFrame }
+        let key = contentKey(for: videoId)
+        let offsets = offsetsByContentKey[key] ?? []
+        var recs: [VectorRecord] = []
+        recs.reserveCapacity(offsets.count)
+        for off in offsets where off >= 0 && off < records.count {
+            recs.append(records[off])
+        }
+        let preferred = recs.first { $0.kind == .temporalClip }
+            ?? recs.first { $0.kind == .thumbnail }
+            ?? recs.first { $0.kind == .deepSceneFrame }
         guard let rec = preferred else { return nil }
         let start = rec.offset * Self.dimension
         return Array(matrix[start ..< (start + Self.dimension)])
     }
 
     public func extractVisualSceneChapters(videoId: String, durationMs: Int64) -> [ChapterMarker] {
-        let frames = records
-            .filter { $0.videoId == videoId && $0.kind == .deepSceneFrame && $0.timestampMs >= 0 }
-            .sorted { $0.timestampMs < $1.timestampMs }
+        let key = contentKey(for: videoId)
+        let offsets = offsetsByContentKey[key] ?? []
+        var frames: [VectorRecord] = []
+        frames.reserveCapacity(offsets.count)
+        for off in offsets where off >= 0 && off < records.count {
+            let rec = records[off]
+            if rec.kind == .deepSceneFrame && rec.timestampMs >= 0 {
+                frames.append(rec)
+            }
+        }
+        frames.sort { $0.timestampMs < $1.timestampMs }
         guard frames.count >= 3 else { return [] }
 
         var chapters: [ChapterMarker] = [ChapterMarker(startMs: 0, title: "Scene 1", isAIGenerated: true)]
@@ -520,12 +711,21 @@ public actor VectorIndexActor {
         minSimilarity: Float = 0.96
     ) -> [(videoIds: [String], similarity: Float)] {
         var repByVideo: [(videoId: String, offset: Int)] = []
-        var seen: Set<String> = []
-        for rec in records where validVideoIds.contains(rec.videoId) {
-            if rec.kind == .thumbnail || rec.kind == .temporalClip {
-                if seen.insert(rec.videoId).inserted {
-                    repByVideo.append((rec.videoId, rec.offset))
+        var seenVideos: Set<String> = []
+        for vid in validVideoIds {
+            guard seenVideos.insert(vid).inserted else { continue }
+            let key = contentKey(for: vid)
+            guard let offsets = offsetsByContentKey[key] else { continue }
+            var rep: VectorRecord?
+            for off in offsets where off >= 0 && off < records.count {
+                let rec = records[off]
+                if rec.kind == .thumbnail || rec.kind == .temporalClip || rec.kind == .deepSceneFrame {
+                    rep = rec
+                    break
                 }
+            }
+            if let rep {
+                repByVideo.append((vid, rep.offset))
             }
         }
         guard repByVideo.count >= 2 else { return [] }
@@ -543,7 +743,9 @@ public actor VectorIndexActor {
         var maxSimForRoot: [Int: Float] = [:]
         for i in 0 ..< repByVideo.count {
             for j in (i + 1) ..< repByVideo.count {
-                let sim = cosineAt(offsetA: repByVideo[i].offset, offsetB: repByVideo[j].offset)
+                let sim = repByVideo[i].offset == repByVideo[j].offset
+                    ? 1.0
+                    : cosineAt(offsetA: repByVideo[i].offset, offsetB: repByVideo[j].offset)
                 if sim >= minSimilarity {
                     let ri = find(i)
                     let rj = find(j)
@@ -573,13 +775,16 @@ public actor VectorIndexActor {
         minContainmentFraction: Double = 0.78
     ) -> [(longerVideoId: String, shorterVideoId: String, similarity: Float)] {
         var scenesByVideo: [String: [Int]] = [:]
-        for rec in records where rec.kind == .deepSceneFrame && durationsByVideoId[rec.videoId] != nil {
-            scenesByVideo[rec.videoId, default: []].append(rec.offset)
+        for vid in durationsByVideoId.keys {
+            let key = contentKey(for: vid)
+            let offs = (offsetsByContentKey[key] ?? []).filter { $0 < records.count && records[$0].kind == .deepSceneFrame }
+            if offs.count >= 2 {
+                scenesByVideo[vid] = offs
+            }
         }
-        let candidates = scenesByVideo.filter { $0.value.count >= 2 }
-        guard candidates.count >= 2 else { return [] }
+        guard scenesByVideo.count >= 2 else { return [] }
 
-        let sortedByDuration = candidates.keys.sorted {
+        let sortedByDuration = scenesByVideo.keys.sorted {
             (durationsByVideoId[$0] ?? 0) > (durationsByVideoId[$1] ?? 0)
         }
 
@@ -587,13 +792,13 @@ public actor VectorIndexActor {
         for i in 0 ..< sortedByDuration.count {
             let longId = sortedByDuration[i]
             let longDur = durationsByVideoId[longId] ?? 0
-            guard longDur >= 10_000, let longOffsets = candidates[longId] else { continue }
+            guard longDur >= 10_000, let longOffsets = scenesByVideo[longId] else { continue }
 
             for j in (i + 1) ..< sortedByDuration.count {
                 let shortId = sortedByDuration[j]
                 let shortDur = durationsByVideoId[shortId] ?? 0
                 guard shortDur >= 2_000, Double(shortDur) <= Double(longDur) * 0.78,
-                      let shortOffsets = candidates[shortId]
+                      let shortOffsets = scenesByVideo[shortId]
                 else { continue }
 
                 var matched = 0
@@ -658,8 +863,16 @@ public actor VectorIndexActor {
     }
 
     private func persist() {
+        let header = VectorIndexSchemaHeader(schemaVersion: Self.currentSchemaVersion, dimension: Self.dimension)
+        if let schemaData = try? JSONEncoder().encode(header) {
+            try? schemaData.write(to: schemaURL, options: .atomic)
+        }
         if let metaData = try? JSONEncoder().encode(records) {
             try? metaData.write(to: metaURL, options: .atomic)
+        }
+        let sortedBindings = Array(bindingsByVideoId.values)
+        if let bindData = try? JSONEncoder().encode(sortedBindings) {
+            try? bindData.write(to: bindingsURL, options: .atomic)
         }
         let vecData = matrix.withUnsafeBufferPointer { Data(buffer: $0) }
         try? vecData.write(to: matrixURL, options: .atomic)
