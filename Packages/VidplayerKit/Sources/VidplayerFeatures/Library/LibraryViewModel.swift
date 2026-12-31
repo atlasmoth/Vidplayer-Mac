@@ -233,25 +233,44 @@ public final class LibraryViewModel {
         if !trimmed.isEmpty {
             let queryLower = trimmed.lowercased()
             let hits = visualHitsByVideoId
-            list = list.filter { video in
-                video.title.lowercased().contains(queryLower)
-                    || video.fileName.lowercased().contains(queryLower)
-                    || video.relativePath.lowercased().contains(queryLower)
-                    || hits[video.id] != nil
+            let ranked: [(video: VideoItem, textRank: Int, semanticScore: Float)] = list.compactMap { video in
+                let textRank = Self.textMatchRank(for: video, queryLower: queryLower)
+                let hit = hits[video.id]
+                guard textRank > 0 || hit != nil else { return nil }
+                return (video, textRank, hit?.score ?? -1)
             }
-            if !hits.isEmpty {
-                return list.sorted { a, b in
-                    let aText = a.title.lowercased().contains(queryLower) ? Float(0.25) : 0
-                    let bText = b.title.lowercased().contains(queryLower) ? Float(0.25) : 0
-                    let aScore = (hits[a.id]?.score ?? 0) + aText
-                    let bScore = (hits[b.id]?.score ?? 0) + bText
-                    if aScore != bScore { return aScore > bScore }
-                    return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            return ranked.sorted { a, b in
+                // Tier 1 (any text match) ALWAYS strictly precedes Tier 2 (semantic-only)
+                let aIsText = a.textRank > 0
+                let bIsText = b.textRank > 0
+                if aIsText != bIsText { return aIsText }
+                if aIsText && a.textRank != b.textRank {
+                    return a.textRank > b.textRank
                 }
-            }
+                if a.semanticScore != b.semanticScore {
+                    return a.semanticScore > b.semanticScore
+                }
+                return a.video.title.localizedCaseInsensitiveCompare(b.video.title) == .orderedAscending
+            }.map(\.video)
         }
 
         return viewMode == .history ? list : sortVideos(list)
+    }
+
+    private static func textMatchRank(for video: VideoItem, queryLower: String) -> Int {
+        let titleLower = video.title.lowercased()
+        if titleLower == queryLower || titleLower.hasPrefix(queryLower) {
+            return 3
+        }
+        if titleLower.contains(queryLower) {
+            return 2
+        }
+        if video.fileName.lowercased().contains(queryLower)
+            || video.relativePath.lowercased().contains(queryLower)
+        {
+            return 1
+        }
+        return 0
     }
 
     private func applyViewModeAndQuickFilter(to visibleBySource: [VideoItem]) -> [VideoItem] {
