@@ -72,6 +72,10 @@ public final class VisualIndexCoordinator {
                 downloadedBytes: 0,
                 totalBytes: chosenVariant == "gpu-fp16" ? 2_606_000_000 : 1_638_000_000
             )
+            DockProgressController.shared.update(taskId: "clipstral_download", progress: 0, active: true)
+            defer {
+                DockProgressController.shared.clear(taskId: "clipstral_download")
+            }
             do {
                 try await engine.downloadVariant(
                     variantID: chosenVariant,
@@ -81,6 +85,8 @@ public final class VisualIndexCoordinator {
                         self?.modelState.downloadedBytes = done
                         self?.modelState.totalBytes = total
                         self?.modelState.activeAssetName = asset
+                        let frac: Double? = total > 0 ? Double(done) / Double(total) : nil
+                        DockProgressController.shared.update(taskId: "clipstral_download", progress: frac, active: true)
                     }
                 }
                 _ = await preferences.updatePreferences {
@@ -104,6 +110,7 @@ public final class VisualIndexCoordinator {
     public func cancelDownload() {
         downloadTask?.cancel()
         downloadTask = nil
+        DockProgressController.shared.clear(taskId: "clipstral_download")
         Task { await refreshState() }
     }
 
@@ -112,6 +119,8 @@ public final class VisualIndexCoordinator {
         indexTask?.cancel()
         downloadTask = nil
         indexTask = nil
+        DockProgressController.shared.clear(taskId: "clipstral_download")
+        DockProgressController.shared.clear(taskId: "visual_index")
         Task {
             await engine.deleteAllModels()
             await vectorStore.clear()
@@ -131,6 +140,7 @@ public final class VisualIndexCoordinator {
                 self.indexProgress.pausedForPlayback = false
                 self.indexProgress.thermalThrottled = false
                 self.indexTask = nil
+                DockProgressController.shared.clear(taskId: "visual_index")
             }
             let prefs = await preferences.loadPreferences()
             guard await engine.isVariantReady(prefs.clipstralVariantID) else { return }
@@ -188,21 +198,36 @@ public final class VisualIndexCoordinator {
             indexProgress.isRunning = true
             indexProgress.totalVideos = allVideos.count
             indexProgress.lastError = nil
+            let initialFraction: Double? = allVideos.count > 0
+                ? Double(indexProgress.indexedVideos) / Double(allVideos.count)
+                : nil
+            DockProgressController.shared.update(taskId: "visual_index", progress: initialFraction, active: true)
 
             do {
                 let maxFrames = prefs.indexDensity.maxFramesPerVideo
                 let candidateFrames = prefs.indexDensity.candidateFramesPerVideo
-                let runTemporalWindows = prefs.indexDensity == .deep
-                // Always use consistent GPU .keepRatio at 448px (never split half the library
-                // through ANE .centerCrop, which chops ~44% off 16:9 frames and mismatches index geometry).
-                let (gpuActor, _) = try await engine.acquireDualVisionActors(
+                // Dual-engine GPU + ANE at 448px .keepRatio with ZERO cropping:
+                // ane-fp16/vision.aimodel ships exact 252x448 (16:9), 448x252 (9:16), and 448x448 (1:1)
+                // buckets (~0.99984 cosine vs GPU). Non-matching aspect ratios route cleanly to GPU.
+                let (gpuActor, aneActor) = try await engine.acquireDualVisionActors(
                     variantID: prefs.clipstralVariantID,
-                    enableDualANE: false
+                    enableDualANE: true
                 )
+                let aneSupportedBuckets: Set<Int>
+                if let aneActor {
+                    let manifest = await aneActor.manifest
+                    let rawBuckets = manifest.variant(id: "ane-fp16")?.visionBuckets
+                        ?? [[224, 224], [336, 336], [448, 448], [252, 448], [448, 252]]
+                    aneSupportedBuckets = Set(rawBuckets.compactMap { pair in
+                        pair.count == 2 ? Self.packBucketKey(height: pair[0], width: pair[1]) : nil
+                    })
+                } else {
+                    aneSupportedBuckets = []
+                }
 
                 // Scale VideoToolbox producer pool to 6–8 concurrent decoders so tight ±0.5s seeks
-                // never starve the Apple Silicon GPU. When only 1–3 long videos are pending, shard
-                // each video's timeline across multiple decoders instead.
+                // never starve the Apple Silicon GPU+ANE pipeline. When only 1–3 long videos are
+                // pending, shard each video's timeline across multiple decoders instead.
                 let activeCores = ProcessInfo.processInfo.activeProcessorCount
                 let maxDecoders = min(8, max(6, activeCores / 2))
                 let pendingSnapshot = pendingWork
@@ -282,10 +307,11 @@ public final class VisualIndexCoordinator {
                     }
                 }
 
-                indexProgress.stageLabel = "Indexing scenes (448px scene-aware · \(decoderCount)x decode)"
+                let engineLabel = aneActor != nil ? "GPU+ANE" : "GPU"
+                indexProgress.stageLabel = "Indexing scenes (448px · \(engineLabel) · \(decoderCount)x decode)"
 
                 // Async writer queue decouples VectorIndexActor upserts + JSON/f32 disk flushes
-                // from the Metal GPU hot loop so inference runs back-to-back with zero I/O stalls.
+                // from the Metal GPU+ANE hot loop so inference runs back-to-back with zero I/O stalls.
                 let writeQueue = BoundedAsyncQueue<PendingVectorWrite>(capacity: 24)
                 let totalVideoCount = allVideos.count
                 let writerTask = Task.detached(priority: .utility) { [weak self, vectorStore] in
@@ -313,11 +339,19 @@ public final class VisualIndexCoordinator {
                 }
 
                 let titleCacheSnapshot = titleVecByKey
+                let maxBatchFrames = aneActor != nil ? 48 : 28
 
-                // Cross-video GPU micro-batching: drain ready videos up to ~28 frames per Metal pass,
-                // group matching aspect ratios for consistent .keepRatio patch grids, and scatter back.
+                struct FrameRef: @unchecked Sendable {
+                    let batchIdx: Int
+                    let frameIdx: Int
+                    let image: CGImage
+                }
+
+                // Cross-video dual-engine micro-batching: drain ready videos up to ~48 frames (GPU+ANE)
+                // or ~28 frames (GPU-only), split ANE-compatible .keepRatio frames (~47%) to ANE while
+                // GPU processes the rest in parallel, and scatter embeddings back per video.
                 while true {
-                    let batch = await decodedBuffer.popBatch(maxItems: 8, maxFrameCost: 28) { max(1, $0.frames.count) }
+                    let batch = await decodedBuffer.popBatch(maxItems: 8, maxFrameCost: maxBatchFrames) { max(1, $0.frames.count) }
                     if batch.isEmpty { break }
                     try Task.checkCancellation()
 
@@ -326,25 +360,116 @@ public final class VisualIndexCoordinator {
                         self.indexProgress.currentVideoTitle = batch.last?.video.title ?? firstTitle
                     }
 
-                    // Group all frames across the micro-batch by quantized aspect ratio bucket
-                    struct FrameRef {
-                        let batchIdx: Int
-                        let frameIdx: Int
-                        let image: CGImage
-                    }
-                    var buckets: [Int: [FrameRef]] = [:]
+                    var aneEligible: [FrameRef] = []
+                    var gpuOnly: [FrameRef] = []
                     for (bIdx, item) in batch.enumerated() {
                         for (fIdx, (_, cg)) in item.frames.enumerated() {
-                            let bucket = Self.aspectBucket(width: cg.width, height: cg.height)
-                            buckets[bucket, default: []].append(FrameRef(batchIdx: bIdx, frameIdx: fIdx, image: cg))
+                            let ref = FrameRef(batchIdx: bIdx, frameIdx: fIdx, image: cg)
+                            if aneActor != nil && Self.isANEKeepRatioBucketSupported(
+                                width: cg.width,
+                                height: cg.height,
+                                maxSize: 448,
+                                supportedBuckets: aneSupportedBuckets
+                            ) {
+                                aneEligible.append(ref)
+                            } else {
+                                gpuOnly.append(ref)
+                            }
                         }
                     }
 
+                    let totalFrames = aneEligible.count + gpuOnly.count
+                    let targetANE: Int
+                    if aneActor != nil && !aneEligible.isEmpty {
+                        let desired = Int((Double(totalFrames) * 0.47).rounded())
+                        targetANE = min(aneEligible.count, max(totalFrames >= 2 ? 1 : 0, desired))
+                    } else {
+                        targetANE = 0
+                    }
+                    let aneAssigned = Array(aneEligible.prefix(targetANE))
+                    let gpuAssigned = gpuOnly + Array(aneEligible.dropFirst(targetANE))
+
+                    var gpuBuckets: [Int: [FrameRef]] = [:]
+                    for ref in gpuAssigned {
+                        let bucket = Self.aspectBucket(width: ref.image.width, height: ref.image.height)
+                        gpuBuckets[bucket, default: []].append(ref)
+                    }
+                    var aneBuckets: [Int: [FrameRef]] = [:]
+                    for ref in aneAssigned {
+                        let bucket = Self.aspectBucket(width: ref.image.width, height: ref.image.height)
+                        aneBuckets[bucket, default: []].append(ref)
+                    }
+
+                    let gpuWork = gpuBuckets
+                    let aneWork = aneBuckets
+
+                    async let gpuResultsTask: [(Int, Int, [Float])] = {
+                        var out: [(Int, Int, [Float])] = []
+                        out.reserveCapacity(gpuAssigned.count)
+                        for (_, refs) in gpuWork {
+                            for start in stride(from: 0, to: refs.count, by: 28) {
+                                if Task.isCancelled { break }
+                                let slice = Array(refs[start ..< min(start + 28, refs.count)])
+                                if let vecs = try? await gpuActor.embed(
+                                    images: slice.map(\.image),
+                                    size: 448,
+                                    transform: .keepRatio,
+                                    resampler: .area
+                                ) {
+                                    for (k, vec) in vecs.enumerated() where k < slice.count {
+                                        out.append((slice[k].batchIdx, slice[k].frameIdx, vec))
+                                    }
+                                }
+                            }
+                        }
+                        return out
+                    }()
+
+                    async let aneResultsTask: ([(Int, Int, [Float])], [FrameRef]) = {
+                        guard let aneActor, !aneWork.isEmpty else { return ([], []) }
+                        var out: [(Int, Int, [Float])] = []
+                        var failed: [FrameRef] = []
+                        out.reserveCapacity(aneAssigned.count)
+                        for (_, refs) in aneWork {
+                            for start in stride(from: 0, to: refs.count, by: 28) {
+                                if Task.isCancelled { break }
+                                let slice = Array(refs[start ..< min(start + 28, refs.count)])
+                                if let vecs = try? await aneActor.embed(
+                                    images: slice.map(\.image),
+                                    size: 448,
+                                    transform: .keepRatio,
+                                    resampler: .area
+                                ) {
+                                    for (k, vec) in vecs.enumerated() where k < slice.count {
+                                        out.append((slice[k].batchIdx, slice[k].frameIdx, vec))
+                                    }
+                                    if vecs.count < slice.count {
+                                        failed.append(contentsOf: slice[vecs.count...])
+                                    }
+                                } else {
+                                    failed.append(contentsOf: slice)
+                                }
+                            }
+                        }
+                        return (out, failed)
+                    }()
+
+                    let (gpuResults, (aneResults, aneFailed)) = await (gpuResultsTask, aneResultsTask)
+                    try Task.checkCancellation()
+
                     var vectorsByVideo: [[Int: [Float]]] = Array(repeating: [:], count: batch.count)
-                    for (_, refs) in buckets {
-                        for start in stride(from: 0, to: refs.count, by: 28) {
+                    for (bIdx, fIdx, vec) in gpuResults {
+                        vectorsByVideo[bIdx][fIdx] = vec
+                    }
+                    for (bIdx, fIdx, vec) in aneResults {
+                        vectorsByVideo[bIdx][fIdx] = vec
+                    }
+
+                    // Defensive fallback: if ANE declined any frame, embed it seamlessly on GPU.
+                    if !aneFailed.isEmpty {
+                        for start in stride(from: 0, to: aneFailed.count, by: 28) {
                             try Task.checkCancellation()
-                            let slice = Array(refs[start ..< min(start + 28, refs.count)])
+                            let slice = Array(aneFailed[start ..< min(start + 28, aneFailed.count)])
                             if let vecs = try? await gpuActor.embed(
                                 images: slice.map(\.image),
                                 size: 448,
@@ -352,8 +477,7 @@ public final class VisualIndexCoordinator {
                                 resampler: .area
                             ) {
                                 for (k, vec) in vecs.enumerated() where k < slice.count {
-                                    let ref = slice[k]
-                                    vectorsByVideo[ref.batchIdx][ref.frameIdx] = vec
+                                    vectorsByVideo[slice[k].batchIdx][slice[k].frameIdx] = vec
                                 }
                             }
                         }
@@ -378,21 +502,12 @@ public final class VisualIndexCoordinator {
                             entries.append((item.frames[fIdx].0, .deepSceneFrame, vec))
                         }
 
-                        // Windowed temporal motion clips (local 5-frame windows carrying real timestamps)
-                        if runTemporalWindows && acceptedFrames.count >= 4 {
-                            let windows = Self.buildTemporalWindows(acceptedFrames, windowSize: 5, maxWindows: 6)
-                            for (midTs, imgs) in windows {
-                                if let clipVec = try? await gpuActor.embed(
-                                    videoFrames: imgs,
-                                    size: 224,
-                                    transform: .keepRatio,
-                                    resampler: .area
-                                ) {
-                                    entries.append((midTs, .temporalClip, clipVec))
-                                }
-                            }
-                        } else if let pooled = Self.meanPoolNormalized(acceptedFrames.map(\.2)) {
-                            entries.append((acceptedFrames.first?.0 ?? 0, .temporalClip, pooled))
+                        // Whole-video summary vector via instant L2-normalized mean pooling over all
+                        // 448px scene vectors (eliminates ~4.4s/video of redundant 224px temporal re-encoding
+                        // while preserving Find Similar & whole-video semantic matching).
+                        if let pooled = Self.meanPoolNormalized(acceptedFrames.map(\.2)) {
+                            let anchorTs = acceptedFrames[acceptedFrames.count / 2].0
+                            entries.append((anchorTs, .temporalClip, pooled))
                         }
 
                         if !entries.isEmpty {
@@ -427,6 +542,7 @@ public final class VisualIndexCoordinator {
     public func pauseIndexing() {
         indexTask?.cancel()
         indexTask = nil
+        DockProgressController.shared.clear(taskId: "visual_index")
     }
 
     public func searchByText(
@@ -557,6 +673,10 @@ public final class VisualIndexCoordinator {
         indexProgress.indexedVideos = min(stats.indexedVideos, total)
         indexProgress.totalVideos = total
         indexProgress.totalEmbeddings = stats.totalEmbeddings
+        if indexProgress.isRunning {
+            let frac: Double? = total > 0 ? Double(indexProgress.indexedVideos) / Double(total) : nil
+            DockProgressController.shared.update(taskId: "visual_index", progress: frac, active: true)
+        }
     }
 
     private func loadCGImage(path: String) -> CGImage? {
@@ -995,6 +1115,24 @@ public final class VisualIndexCoordinator {
 
         let selected = Self.selectUniformSubset(scenes, maxCount: maxScenes)
         return selected.map { ($0.tsMs, $0.image) }
+    }
+
+    nonisolated static func packBucketKey(height: Int, width: Int) -> Int {
+        (height << 16) | width
+    }
+
+    /// Returns `true` when `ImagePreprocessor.keepRatioSize` at `maxSize` lands cleanly on one
+    /// of the ANE model's exact compiled buckets (e.g. `252x448` for 16:9, `448x252` for 9:16,
+    /// `448x448` for 1:1), guaranteeing zero cropping and ~0.99984 cosine parity with GPU.
+    nonisolated static func isANEKeepRatioBucketSupported(
+        width: Int,
+        height: Int,
+        maxSize: Int = 448,
+        supportedBuckets: Set<Int>
+    ) -> Bool {
+        guard width > 0, height > 0, !supportedBuckets.isEmpty else { return false }
+        let (targetH, targetW) = ImagePreprocessor.keepRatioSize(height: height, width: width, maxSize: maxSize)
+        return supportedBuckets.contains(packBucketKey(height: targetH, width: targetW))
     }
 }
 

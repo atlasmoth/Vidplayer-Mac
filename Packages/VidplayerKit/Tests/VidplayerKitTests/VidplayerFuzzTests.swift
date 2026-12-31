@@ -723,4 +723,25 @@ struct VidplayerFuzzTests {
         #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) == VisualIndexCoordinator.aspectBucket(width: 1920, height: 1080))
         #expect(VisualIndexCoordinator.aspectBucket(width: 448, height: 252) != VisualIndexCoordinator.aspectBucket(width: 252, height: 448))
     }
+
+    @Test("ANE keepRatio exact-bucket routing matches 16:9, 9:16, and 1:1 with zero cropping and routes 4:3/21:9 to GPU")
+    func aneKeepRatioBucketRouting() {
+        let aneBuckets: Set<Int> = [
+            VisualIndexCoordinator.packBucketKey(height: 224, width: 224),
+            VisualIndexCoordinator.packBucketKey(height: 336, width: 336),
+            VisualIndexCoordinator.packBucketKey(height: 448, width: 448),
+            VisualIndexCoordinator.packBucketKey(height: 252, width: 448),
+            VisualIndexCoordinator.packBucketKey(height: 448, width: 252),
+        ]
+
+        // 16:9 landscape, 9:16 portrait, and 1:1 square hit exact ANE buckets
+        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1920, height: 1080, supportedBuckets: aneBuckets))
+        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1080, height: 1920, supportedBuckets: aneBuckets))
+        #expect(VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1080, height: 1080, supportedBuckets: aneBuckets))
+
+        // 4:3 (336x448) and 21:9 ultrawide (196x448) are NOT in ane-fp16 buckets -> route to GPU
+        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 1440, height: 1080, supportedBuckets: aneBuckets))
+        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 2560, height: 1080, supportedBuckets: aneBuckets))
+        #expect(!VisualIndexCoordinator.isANEKeepRatioBucketSupported(width: 0, height: 1080, supportedBuckets: aneBuckets))
+    }
 }
