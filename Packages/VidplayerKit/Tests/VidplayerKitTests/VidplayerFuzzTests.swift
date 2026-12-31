@@ -290,11 +290,18 @@ struct VidplayerFuzzTests {
         let ranked = DuplicateFinderService.rankBestFirst([low, high])
         #expect(ranked.first?.id == "high")
 
-        // End-to-end Tier 1 exact duplicate scan
+        // End-to-end exact duplicate scan (including overlapping-source canonical path guard)
+        let sameFileOtherSource = VideoItem(id: "overlap_a", sourceId: "s2", fileName: "a.mp4", title: "A", urlString: f1.absoluteString, sizeBytes: 300_000, durationMs: 60_000, videoWidth: 1920, videoHeight: 1080, isHDR: false)
         let vecDir = dir.appendingPathComponent("vecs", isDirectory: true)
         let store = VectorIndexActor(directory: vecDir)
         let finder = DuplicateFinderService(vectorStore: store)
-        let groups = await finder.scan(videos: [low, high, diff]) { _ in }
+
+        // Single physical file imported via two overlapping sources must NEVER be flagged as duplicate
+        let overlapOnly = await finder.scan(videos: [low, sameFileOtherSource]) { _ in }
+        #expect(overlapOnly.isEmpty)
+
+        // Two distinct identical files ARE flagged; overlapping duplicate entry is ignored
+        let groups = await finder.scan(videos: [low, sameFileOtherSource, high, diff]) { _ in }
         #expect(groups.count == 1)
         #expect(groups.first?.kind == .exactHash)
         #expect(groups.first?.recommendedKeeperId == "high")

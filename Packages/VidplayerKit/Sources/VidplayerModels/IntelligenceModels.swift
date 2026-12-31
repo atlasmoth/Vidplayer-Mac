@@ -250,8 +250,6 @@ public struct SubtitleGenerationProgress: Hashable, Sendable {
 
 public enum DuplicateMatchKind: String, Codable, Sendable, CaseIterable, Identifiable {
     case exactHash = "Exact Copy"
-    case reencode = "Re-encode"
-    case trimmedClip = "Shorter Clip"
 
     public var id: String { rawValue }
 }

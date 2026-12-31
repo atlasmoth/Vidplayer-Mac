@@ -35,10 +35,8 @@ public struct DuplicatesView: View {
                     Spacer()
                     ExpressiveEmptyCard(
                         systemImage: "checkmark.seal.fill",
-                        title: vm.duplicateGroups.isEmpty ? "No duplicates scanned yet" : "No matches in this filter",
-                        message: vm.duplicateGroups.isEmpty
-                            ? "Run a 3-tier scan: exact SHA-256 byte copies, re-encode/resolution variants (dHash + AI), and shorter trimmed clips."
-                            : "Switch filter pills above to inspect other duplicate categories.",
+                        title: "No exact duplicates found",
+                        message: "Scans for 100% byte-identical duplicate files using file size and SHA-256 verification.",
                         primaryTitle: "Scan for Duplicates",
                         onPrimary: { vm.scanDuplicates() }
                     )
@@ -71,7 +69,7 @@ public struct DuplicatesView: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(VidplayerTheme.onSurface)
                 if vm.duplicateGroups.isEmpty {
-                    Text("3-tier detection: Exact SHA-256 · Visual dHash + AI Re-encodes · Trimmed Clips")
+                    Text("Exact SHA-256 detection — finds 100% identical file copies safely")
                         .font(.caption)
                         .foregroundStyle(VidplayerTheme.onSurfaceVariant)
                 } else {
@@ -112,21 +110,13 @@ public struct DuplicatesView: View {
 
     private func filterAndActionBar(vm: LibraryViewModel) -> some View {
         HStack(spacing: 8) {
-            filterPill(label: "All (\(vm.duplicateGroups.count))", active: vm.duplicateFilterKind == nil) {
-                vm.duplicateFilterKind = nil
-            }
-            ForEach(DuplicateMatchKind.allCases) { kind in
-                let count = vm.duplicateGroups.filter { $0.kind == kind }.count
-                if count > 0 {
-                    filterPill(label: "\(kind.rawValue) (\(count))", active: vm.duplicateFilterKind == kind) {
-                        vm.duplicateFilterKind = kind
-                    }
-                }
-            }
+            Text("\(vm.duplicateGroups.count) exact duplicate group\(vm.duplicateGroups.count == 1 ? "" : "s")")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VidplayerTheme.onSurfaceVariant)
 
             Spacer()
 
-            Button("Select Exact Copies") {
+            Button("Select All Extras") {
                 vm.selectAllExactDuplicates()
             }
             .buttonStyle(.bordered)
@@ -279,8 +269,6 @@ public struct DuplicatesView: View {
     private func kindBadge(_ kind: DuplicateMatchKind) -> some View {
         let (icon, color): (String, Color) = switch kind {
         case .exactHash: ("equal.circle.fill", Color.green)
-        case .reencode: ("sparkles.rectangle.stack", VidplayerTheme.aiPeriwinkle)
-        case .trimmedClip: ("scissors", VidplayerTheme.accentPeach)
         }
         return Label(kind.rawValue, systemImage: icon)
             .font(.caption.weight(.semibold))

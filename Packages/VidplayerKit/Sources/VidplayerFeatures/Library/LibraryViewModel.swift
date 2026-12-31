@@ -860,7 +860,7 @@ public final class LibraryViewModel {
         let snapshot = videos.filter { !locked.contains($0.sourceId) }
         duplicateScanProgress = DuplicateScanProgress(
             isScanning: true,
-            stageLabel: "Starting 3-tier duplicate scan…",
+            stageLabel: "Scanning for exact duplicate files…",
             processed: 0,
             total: snapshot.count
         )
